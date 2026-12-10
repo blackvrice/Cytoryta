@@ -1,0 +1,116 @@
+// Cytoryta 벤치마크: Genesyra 와 같은 ecs.iterate · ecs.churn + Cytoryta 전용 (each · parallelEach · Scheduler · 해시)
+//   CytorytaBench [--quick] [--repeats N] [--json out.json]
+// 수치는 기계 · 빌드 설정에 따라 다르다. docs/PERFORMANCE.md 에 측정 환경과 함께 기록한다. Release 로 돌린다.
+
+#include <cstdio>
+#include <format>
+#include <string>
+#include <thread>
+
+#include <axiontela/task/JobSystem.hpp>
+
+#include <cytoryta/determinism/WorldHash.hpp>
+#include <cytoryta/diagnostics/SystemTimingProfiler.hpp>
+#include <cytoryta/scheduler/Scheduler.hpp>
+
+#include "CytorytaBackend.hpp"
+
+using namespace cybench;
+
+namespace {
+
+void parallel(Context& ctx, int n) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    for (const unsigned workers : {0u, 2u, 4u, hw > 1 ? hw - 1 : 1u}) {
+        cytoryta::World w;
+        populate<CytorytaBackend>(w, n, 2);
+        axiontela::JobSystem jobs(workers);
+        const int passes = ctx.quick ? 2 : 40;
+        const auto samples = measure(ctx.repeats, [&] {
+            for (int p = 0; p < passes; ++p) {
+                w.query<BA, const BB>().parallelEach(workers == 0 ? nullptr : &jobs, 4096, [](BA& a, const BB& b) {
+                    // 엔티티당 일이 조금 있는 커널 (병렬 이득이 보이도록)
+                    for (int k = 0; k < 16; ++k) {
+                        a.x = a.x * 0.999f + b.x * 0.001f;
+                        a.y = a.y * 0.999f + b.y * 0.001f;
+                    }
+                });
+            }
+            doNotOptimize(w);
+        });
+        const double ns = median(samples) / (static_cast<double>(passes) * n);
+        ctx.results.push_back({"cytoryta", "query.parallelEach", std::format("entities={} workers={}", n, workers),
+                               "ns_per_entity", ns});
+        std::printf("  %-9s %-16s entities=%-6d workers=%-3u  %8.2f ns/entity\n", "cytoryta", "query.parallelEach", n,
+                    workers, ns);
+    }
+}
+
+// Scheduler 오버헤드: 빈 System 20 개 × 틱. 프로파일러 있을 때 · 없을 때
+void scheduler(Context& ctx) {
+    for (const bool profiled : {false, true}) {
+        cytoryta::World w;
+        cytoryta::Scheduler s;
+        for (int i = 0; i < 20; ++i) {
+            (void)s.addSystem(std::format("system{}", i)).phase(static_cast<cytoryta::PhaseId>(1000 * (1 + i % 5)))
+                .run([](cytoryta::SystemContext&) {});
+        }
+        cytoryta::SystemTimingProfiler profiler;
+        const int ticks = ctx.quick ? 100 : 20000;
+        const auto samples = measure(ctx.repeats, [&] {
+            for (int t = 0; t < ticks; ++t) {
+                (void)s.update(w, cytoryta::RunInfo{.tick = static_cast<cytoryta::Tick>(t),
+                                                    .profiler = profiled ? &profiler : nullptr});
+            }
+        });
+        const double ns = median(samples) / (static_cast<double>(ticks) * 20.0);
+        ctx.results.push_back({"cytoryta", "scheduler.update", std::format("systems=20 profiler={}", profiled),
+                               "ns_per_system", ns});
+        std::printf("  %-9s %-16s systems=20 profiler=%-5s     %8.2f ns/system\n", "cytoryta", "scheduler.update",
+                    profiled ? "on" : "off", ns);
+    }
+}
+
+// WorldHash: 엔티티당 Hashed 컴포넌트 2 개
+void worldHash(Context& ctx, int n) {
+    cytoryta::World w;
+    populate<CytorytaBackend>(w, n, 2);
+    cytoryta::ComponentRegistry reg;
+    (void)reg.add<BA>();
+    (void)reg.add<BB>();
+    const int passes = ctx.quick ? 1 : (n <= 10000 ? 50 : 10);
+    cytoryta::u64 h = 0;
+    const auto samples = measure(ctx.repeats, [&] {
+        for (int p = 0; p < passes; ++p) {
+            h ^= *cytoryta::computeWorldHash(w, reg);
+        }
+    });
+    doNotOptimize(h);
+    const double ns = median(samples) / (static_cast<double>(passes) * n);
+    ctx.results.push_back({"cytoryta", "world.hash", std::format("entities={} hashed=2", n), "ns_per_entity", ns});
+    std::printf("  %-9s %-16s entities=%-6d hashed=2      %8.2f ns/entity\n", "cytoryta", "world.hash", n, ns);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string json;
+    Context ctx = parseArgs(argc, argv, &json);
+    std::printf("Cytoryta benchmarks (repeats=%d%s)\n", ctx.repeats, ctx.quick ? ", quick" : "");
+    for (const int n : sizes(ctx)) {
+        for (const int comps : {1, 2, 4}) {
+            iterate<CytorytaBackend>(ctx, n, comps);
+            iterate<CytorytaEachBackend>(ctx, n, comps);
+        }
+    }
+    for (const int n : sizes(ctx)) {
+        churn<CytorytaBackend>(ctx, n);
+    }
+    parallel(ctx, ctx.quick ? 10000 : 200000);
+    scheduler(ctx);
+    for (const int n : sizes(ctx)) {
+        worldHash(ctx, n);
+    }
+    writeJson(ctx, json);
+    return 0;
+}

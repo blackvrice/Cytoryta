@@ -1,0 +1,118 @@
+# 모듈 타깃 생성 (cmake/AxiontelaModules.cmake 와 같은 규칙). 그래프는 cmake/CytorytaModuleGraph.cmake.
+#
+#   모듈 <Name> → 타깃 Cytoryta<Name> (별칭 · export 이름 Cytoryta::<Name>), 라이브러리 파일 Cytoryta<Name>[d].lib/.a
+#   헤더  include/cytoryta/<name>/*.hpp         (공개 · 설치)
+#   소스  src/<name>/*.cpp                      (모든 플랫폼)
+#         src/<name>/windows|posix|linux|macos/*.cpp  (해당 플랫폼만)
+#   소스가 없으면 INTERFACE (헤더 전용) 라이브러리다.
+#
+# 옵션 CYTORYTA_MODULE_<NAME> (대문자) 로 모듈을 끈다. 켜진 모듈이 의존하는 모듈은 자동으로 켜진다.
+
+foreach(_module IN LISTS CYTORYTA_MODULES)
+    string(TOUPPER "${_module}" _upper)
+    option(CYTORYTA_MODULE_${_upper} "Build the Cytoryta ${_module} module" ON)
+endforeach()
+
+function(cytoryta_resolve_enabled_modules)
+    set(required "")
+    foreach(module IN LISTS CYTORYTA_MODULES)
+        string(TOUPPER "${module}" upper)
+        if(CYTORYTA_MODULE_${upper})
+            list(APPEND required ${module})
+        endif()
+    endforeach()
+    set(reversed ${CYTORYTA_MODULES})
+    list(REVERSE reversed)
+    foreach(module IN LISTS reversed)
+        if(module IN_LIST required)
+            foreach(dep IN LISTS CYTORYTA_MODULE_DEPS_${module})
+                if(NOT dep IN_LIST required)
+                    message(STATUS "Cytoryta: enabling ${dep} (required by ${module})")
+                    list(APPEND required ${dep})
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+    set(enabled "")
+    foreach(module IN LISTS CYTORYTA_MODULES)
+        if(module IN_LIST required)
+            list(APPEND enabled ${module})
+        endif()
+    endforeach()
+    set(CYTORYTA_ENABLED_MODULES ${enabled} PARENT_SCOPE)
+endfunction()
+
+function(cytoryta_module_dir module out)
+    string(TOLOWER "${module}" lower)
+    set(${out} ${lower} PARENT_SCOPE)
+endfunction()
+
+function(cytoryta_add_module module)
+    cytoryta_module_dir(${module} dir)
+    set(target Cytoryta${module})
+
+    foreach(dep IN LISTS CYTORYTA_MODULE_DEPS_${module})
+        if(NOT TARGET Cytoryta${dep})
+            message(FATAL_ERROR "Cytoryta: module ${module} depends on ${dep}, which is not defined before it "
+                "(cmake/CytorytaModuleGraph.cmake must be topologically ordered)")
+        endif()
+    endforeach()
+
+    file(GLOB headers CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/include/cytoryta/${dir}/*.hpp")
+    file(GLOB sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/${dir}/*.cpp" "${PROJECT_SOURCE_DIR}/src/${dir}/*.hpp")
+    set(platform_dirs "")
+    if(WIN32)
+        list(APPEND platform_dirs windows)
+    else()
+        list(APPEND platform_dirs posix)
+        if(APPLE)
+            list(APPEND platform_dirs macos)
+        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            list(APPEND platform_dirs linux)
+        endif()
+    endif()
+    foreach(pdir IN LISTS platform_dirs)
+        file(GLOB psources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/${dir}/${pdir}/*.cpp"
+            "${PROJECT_SOURCE_DIR}/src/${dir}/${pdir}/*.hpp")
+        list(APPEND sources ${psources})
+    endforeach()
+
+    set(private_headers ${sources})
+    list(FILTER private_headers INCLUDE REGEX "\\.hpp$")
+    list(FILTER sources INCLUDE REGEX "\\.cpp$")
+    if(sources)
+        add_library(${target} ${sources} ${private_headers} ${headers})
+        set(scope PUBLIC)
+        target_link_libraries(${target} PRIVATE $<BUILD_INTERFACE:cytoryta_warnings> $<BUILD_INTERFACE:cytoryta_sanitizers>
+            $<BUILD_INTERFACE:cytoryta_deterministic_fp>)
+        target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+        if(MSVC)
+            target_compile_options(${target} PRIVATE "$<$<CONFIG:Release>:/Zi>")
+            set_target_properties(${target} PROPERTIES
+                COMPILE_PDB_NAME ${target}
+                COMPILE_PDB_NAME_DEBUG ${target}d
+                COMPILE_PDB_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/pdb/$<CONFIG>")
+        endif()
+    else()
+        add_library(${target} INTERFACE ${headers})
+        set(scope INTERFACE)
+    endif()
+    add_library(Cytoryta::${module} ALIAS ${target})
+    set_target_properties(${target} PROPERTIES EXPORT_NAME ${module} FOLDER "Cytoryta")
+    target_compile_features(${target} ${scope} cxx_std_23)
+    target_include_directories(${target} ${scope}
+        "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+    target_compile_options(${target} ${scope} "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+    foreach(dep IN LISTS CYTORYTA_MODULE_DEPS_${module})
+        target_link_libraries(${target} ${scope} Cytoryta${dep})
+    endforeach()
+    foreach(dep IN LISTS CYTORYTA_MODULE_AXIONTELA_DEPS_${module})
+        if(NOT TARGET Axiontela::${dep})
+            message(FATAL_ERROR "Cytoryta: module ${module} needs Axiontela::${dep}, which the Axiontela package does not provide")
+        endif()
+        target_link_libraries(${target} ${scope} Axiontela::${dep})
+    endforeach()
+
+    set_property(GLOBAL APPEND PROPERTY CYTORYTA_BUILT_TARGETS ${target})
+endfunction()

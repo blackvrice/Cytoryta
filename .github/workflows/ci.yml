@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  AXIONTELA_REF: v0.1.0 # 소스가 필요한 작업 (새니타이저) 용 — cytoryta.lock.json 의 버전과 같아야 한다
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Module dependency check
+        run: cmake -P tools/check_module_deps.cmake
+      - name: Module dependency check (self-test)
+        run: cmake -P tools/check_module_deps_selftest.cmake
+
+  build:
+    # Axiontela 는 잠금 파일의 릴리스 패키지 (PACKAGE 모드, SHA-256 검증)
+    name: ${{ matrix.preset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, preset: windows-msvc,     package: true }
+          - { os: ubuntu-24.04, preset: linux-gcc,        package: true,  cxx: g++-14 }
+          - { os: ubuntu-24.04, preset: linux-clang,      package: false, cxx: clang++-19, axsource: true } # Axiontela 에 linux-x64-clang 패키지가 없다
+          - { os: macos-15,     preset: macos-appleclang, package: true }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: matrix.axsource
+        with:
+          repository: blackvrice/Axiontela
+          ref: ${{ env.AXIONTELA_REF }}
+          path: _axiontela
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ninja-build g++-14 clang-19
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
+      - name: Configure
+        shell: bash
+        run: |
+          extra=""
+          if [ -n "${{ matrix.cxx }}" ]; then extra="-DCMAKE_CXX_COMPILER=${{ matrix.cxx }}"; fi
+          if [ "${{ matrix.axsource }}" = "true" ]; then extra="$extra -DCYTORYTA_AXIONTELA_MODE=SOURCE -DCYTORYTA_AXIONTELA_SOURCE_DIR=${{ github.workspace }}/_axiontela"; fi
+          cmake --preset ${{ matrix.preset }} -DCYTORYTA_GIT_COMMIT=${{ github.sha }} $extra
+      - name: Build Debug
+        run: cmake --build --preset ${{ matrix.preset }}-debug
+      - name: Test Debug
+        run: ctest --preset ${{ matrix.preset }}-debug
+      - name: Build Release
+        run: cmake --build build/${{ matrix.preset }} --config Release
+      - name: Test Release
+        run: ctest --test-dir build/${{ matrix.preset }} -C Release --output-on-failure
+      - name: Package
+        if: matrix.package
+        run: cmake -DPRESET=${{ matrix.preset }} -P tools/package.cmake
+      - name: Consumer test (installed package + lock file)
+        if: matrix.package
+        shell: bash
+        run: |
+          pkg=$(ls -d out/packages/Cytoryta-*/ | grep -v symbols | head -1)
+          cmake -DPACKAGE_DIR="$pkg" -P tools/test_consumer.cmake
+      - uses: actions/upload-artifact@v4
+        if: matrix.package
+        with:
+          name: package-${{ matrix.preset }}
+          path: |
+            out/packages/*.zip
+            out/packages/*.tar.gz
+            out/packages/*.sha256
+
+  sanitizers:
+    # ASan + UBSan: Axiontela 도 계측해야 하므로 고정 태그의 소스로 빌드 (SOURCE 모드)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackvrice/Axiontela
+          ref: ${{ env.AXIONTELA_REF }}
+          path: _axiontela
+      - name: Install toolchain
+        run: sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ninja-build clang-19 libclang-rt-19-dev g++-14
+      - name: Configure
+        run: cmake --preset linux-clang-asan -DCMAKE_CXX_COMPILER=clang++-19 -DCYTORYTA_AXIONTELA_SOURCE_DIR=${{ github.workspace }}/_axiontela
+      - name: Build
+        run: cmake --build --preset linux-clang-asan-debug
+      - name: Test
+        run: ctest --preset linux-clang-asan-debug
+
+  tsan:
+    # ThreadSanitizer: parallelEach · JobSystem 경로 (Query · 결정론 시험). Axiontela 도 계측하려고 소스로 빌드
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackvrice/Axiontela
+          ref: ${{ env.AXIONTELA_REF }}
+          path: _axiontela
+      - name: Install toolchain
+        run: sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ninja-build clang-19 libclang-rt-19-dev
+      - name: Configure
+        run: cmake --preset linux-clang -B build/linux-clang-tsan -DCMAKE_CXX_COMPILER=clang++-19 -DCYTORYTA_ENABLE_TSAN=ON -DCYTORYTA_AXIONTELA_MODE=SOURCE -DCYTORYTA_AXIONTELA_SOURCE_DIR=${{ github.workspace }}/_axiontela
+      - name: Build
+        run: cmake --build build/linux-clang-tsan --config Debug --target CytorytaTestsQuery CytorytaTestsParallelDeterminism
+      - name: Test
+        run: ctest --test-dir build/linux-clang-tsan -C Debug -R "^(Query|ParallelDeterminism)$" --output-on-failure
+
+  oracle:
+    # Genesyra (Sandbox) 실제 ECS 소스와의 Oracle 시험 + 기준선 벤치 (빠른 모드). Sandbox 저장소를 읽을 수 있을 때만:
+    # 저장소 변수 CYTORYTA_ORACLE=true 와 비밀 SANDBOX_TOKEN (읽기 권한) 이 필요하다.
+    if: vars.CYTORYTA_ORACLE == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackvrice/Sandbox
+          token: ${{ secrets.SANDBOX_TOKEN }}
+          path: _sandbox
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure
+        run: cmake --preset windows-msvc -DCYTORYTA_BUILD_BENCHMARKS=ON "-DCYTORYTA_SANDBOX_DIR=${{ github.workspace }}/_sandbox"
+      - name: Build
+        run: cmake --build build/windows-msvc --config Release
+      - name: Oracle
+        run: ctest --test-dir build/windows-msvc -C Release -R SandboxOracle --output-on-failure
+      - name: Baseline benchmark (quick)
+        run: build/windows-msvc/benchmarks/Release/CytorytaBenchCompareGenesyra.exe --quick
+
+  shared:
+    # BUILD_SHARED_LIBS=ON — 정적 패키지와 별개로 동적 빌드가 깨지지 않는지 본다 (Axiontela 는 소스로)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: blackvrice/Axiontela
+          ref: ${{ env.AXIONTELA_REF }}
+          path: _axiontela
+      - name: Install toolchain
+        run: sudo apt-get update -o Acquire::Retries=3 && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 ninja-build g++-14
+      - name: Configure
+        run: cmake --preset linux-gcc -B build/linux-gcc-shared -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_COMPILER=g++-14 -DCYTORYTA_AXIONTELA_MODE=SOURCE -DCYTORYTA_AXIONTELA_SOURCE_DIR=${{ github.workspace }}/_axiontela
+      - name: Build
+        run: cmake --build build/linux-gcc-shared --config Debug
+      - name: Test
+        run: ctest --test-dir build/linux-gcc-shared -C Debug --output-on-failure
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, build, sanitizers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release (draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Cytoryta ${GITHUB_REF_NAME}" --notes "See CHANGELOG.md" --draft

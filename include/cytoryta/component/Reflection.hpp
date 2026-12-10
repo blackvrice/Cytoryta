@@ -50,11 +50,23 @@ struct FieldMeta {
     }
 };
 
+// 힌트 자리에는 cytoryta::Hint 또는 응용이 정의한 1바이트 열거형 (예: Genesyra 의 sbx::ecs::Hint — PrefabRef 등
+// 게임 전용 값을 가진다) 이 올 수 있다. 내장 Visitor 는 그 값을 바탕 숫자 그대로 cytoryta::Hint 로 본다.
+template <class H>
+concept HintType = std::is_enum_v<H> && sizeof(H) == 1;
+
+template <HintType H>
+[[nodiscard]] constexpr Hint toHint(H h) noexcept {
+    return static_cast<Hint>(static_cast<u8>(h));
+}
+
 namespace detail {
 // Reflectable 개념 검사용. 어떤 필드 타입이든 받아서 버린다.
 struct NullVisitor {
     template <class F>
-    void field(std::string_view, F&, Hint = Hint::None, const FieldMeta& = {}) {}
+    void field(std::string_view, F&) {}
+    template <class F, HintType H>
+    void field(std::string_view, F&, H, const FieldMeta& = {}) {}
 };
 } // namespace detail
 

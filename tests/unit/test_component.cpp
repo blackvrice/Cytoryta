@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <cstdint>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -32,6 +33,19 @@ void reflect(V& v, Nested& c) {
     v.field("target", c.target);
 }
 } // namespace cytest
+namespace cytest {
+enum class GameHint : std::uint8_t { None = 0, PrefabRef = 6 }; // 응용 전용 힌트 (Genesyra 의 sbx::ecs::Hint 처럼)
+struct AppHinted {
+    std::uint64_t prefab = 0;
+    f32 speed = 0;
+};
+template <class V>
+void reflect(V& v, AppHinted& c) {
+    v.field("prefab", c.prefab, GameHint::PrefabRef);
+    v.field("speed", c.speed, GameHint::None, cytoryta::FieldMeta::range(0, 10));
+}
+} // namespace cytest
+CYTORYTA_COMPONENT(cytest::AppHinted, "test.app_hinted", 1, cytoryta::ComponentFlags::Hashed);
 CYTORYTA_COMPONENT(cytest::Unreflected, "test.unreflected", 1, cytoryta::ComponentFlags::Hashed);
 CYTORYTA_COMPONENT(cytest::Nested, "test.nested", 1, cytoryta::ComponentFlags::Hashed);
 // 다른 이름 · 같은 해시 충돌은 실제로 만들기 어렵다 — 같은 이름을 다른 타입에 붙여 stableId 충돌을 만든다
@@ -188,4 +202,19 @@ TEST_CASE("access set: declarations, implicit read on write and conflicts") {
     c.read<Velocity>();
     CHECK(a.conflictsWith(b)); // 쓰기 · 읽기
     CHECK_FALSE(a.conflictsWith(c)); // 둘 다 읽기
+}
+
+TEST_CASE("reflection: application-defined hint enums are accepted by the built-in visitors") {
+    static_assert(HasReflect<AppHinted>);
+    ComponentRegistry reg;
+    REQUIRE(reg.add<AppHinted>().has_value());
+    const ComponentDescriptor* d = reg.find<AppHinted>();
+    REQUIRE(d->fields.size() == 2);
+    CHECK(static_cast<int>(d->fields[0].hint) == 6);
+    CHECK(d->fields[1].meta.hasRange);
+    axiontela::Fnv1a64 h;
+    hashComponent(h, AppHinted{42, 1.0f});
+    axiontela::Fnv1a64 e;
+    e.u64le(42).i64le(1024);
+    CHECK(h.value() == e.value());
 }

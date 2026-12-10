@@ -58,8 +58,13 @@ public:
 
     explicit HashVisitor(axiontela::Fnv1a64& h) noexcept : m_hash(h) {}
 
+    // 힌트 · 메타는 해시에 들어가지 않는다 (H2). 힌트는 cytoryta::Hint 또는 응용의 1바이트 열거형 (Reflection.hpp)
     template <class F>
-    void field(std::string_view /*name*/, F& value, Hint = Hint::None, const FieldMeta& = {}) {
+    void field(std::string_view /*name*/, F& value) {
+        feed(m_hash, value);
+    }
+    template <class F, HintType H>
+    void field(std::string_view /*name*/, F& value, H, const FieldMeta& = {}) {
         feed(m_hash, value);
     }
 

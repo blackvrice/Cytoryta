@@ -97,8 +97,12 @@ constexpr FieldKind fieldKindOf() noexcept {
 struct FieldListVisitor {
     std::vector<FieldDescriptor>& out;
     template <class F>
-    void field(std::string_view name, F&, Hint hint = Hint::None, const FieldMeta& meta = {}) {
-        out.push_back(FieldDescriptor{name, fieldKindOf<F>(), hint, meta, static_cast<u32>(sizeof(F))});
+    void field(std::string_view name, F& value) {
+        field(name, value, Hint::None);
+    }
+    template <class F, HintType H>
+    void field(std::string_view name, F&, H hint, const FieldMeta& meta = {}) {
+        out.push_back(FieldDescriptor{name, fieldKindOf<F>(), toHint(hint), meta, static_cast<u32>(sizeof(F))});
     }
 };
 

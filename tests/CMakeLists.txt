@@ -1,0 +1,88 @@
+# 테스트. 모듈별 단위 테스트 실행 파일 CytorytaTests<Module> 은 그 모듈 (과 의존) 만 링크한다 — 모듈 독립 사용 검증.
+# 새 테스트는 tests/<종류>/test_<주제>.cpp 를 만들고 아래 표에 넣는다.
+
+set(CYTORYTA_TESTS_Base        unit/test_base.cpp)
+set(CYTORYTA_TESTS_Entity      unit/test_entity.cpp)
+set(CYTORYTA_TESTS_Component   unit/test_component.cpp)
+set(CYTORYTA_TESTS_Storage     unit/test_storage.cpp)
+set(CYTORYTA_TESTS_Query       unit/test_query.cpp)
+set(CYTORYTA_TESTS_World       unit/test_world.cpp)
+set(CYTORYTA_TESTS_Command     unit/test_command.cpp)
+set(CYTORYTA_TESTS_System      unit/test_system.cpp)
+set(CYTORYTA_TESTS_Scheduler   unit/test_scheduler.cpp)
+set(CYTORYTA_TESTS_Determinism unit/test_determinism.cpp)
+set(CYTORYTA_TESTS_Simulation  unit/test_simulation.cpp)
+set(CYTORYTA_TESTS_Diagnostics unit/test_diagnostics.cpp)
+
+add_library(cytoryta_doctest_main STATIC main.cpp)
+target_include_directories(cytoryta_doctest_main SYSTEM PUBLIC third_party)
+target_compile_definitions(cytoryta_doctest_main PUBLIC DOCTEST_CONFIG_USE_STD_HEADERS)
+target_compile_features(cytoryta_doctest_main PUBLIC cxx_std_23)
+target_compile_options(cytoryta_doctest_main PUBLIC "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+target_link_libraries(cytoryta_doctest_main PUBLIC cytoryta_sanitizers)
+
+function(cytoryta_test_target exe)
+    target_link_libraries(${exe} PRIVATE cytoryta_warnings cytoryta_deterministic_fp)
+    target_include_directories(${exe} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_target_properties(${exe} PROPERTIES FOLDER "Cytoryta/Tests")
+endfunction()
+
+foreach(module IN LISTS CYTORYTA_ENABLED_MODULES)
+    if(NOT CYTORYTA_TESTS_${module})
+        message(FATAL_ERROR "Cytoryta: module ${module} has no unit tests (tests/CMakeLists.txt)")
+    endif()
+    set(exe CytorytaTests${module})
+    add_executable(${exe} ${CYTORYTA_TESTS_${module}})
+    target_link_libraries(${exe} PRIVATE Cytoryta::${module} cytoryta_doctest_main)
+    cytoryta_test_target(${exe})
+    add_test(NAME ${module} COMMAND ${exe} --no-intro=true)
+    set_tests_properties(${module} PROPERTIES LABELS "unit;${module}")
+endforeach()
+
+# 여러 모듈을 함께 쓰는 테스트 (통합 · 결정론 · 부하 · 퍼즈)
+if(TARGET CytorytaSimulation)
+    add_executable(CytorytaTestsIntegration integration/test_integration.cpp integration/test_stress.cpp)
+    target_link_libraries(CytorytaTestsIntegration PRIVATE Cytoryta::Core cytoryta_doctest_main)
+    cytoryta_test_target(CytorytaTestsIntegration)
+    add_test(NAME Integration COMMAND CytorytaTestsIntegration --no-intro=true)
+    set_tests_properties(Integration PROPERTIES LABELS "integration")
+
+    # Worker 1/2/4/8/16 에서 같은 해시 시퀀스
+    add_executable(CytorytaTestsParallelDeterminism integration/test_parallel_determinism.cpp)
+    target_link_libraries(CytorytaTestsParallelDeterminism PRIVATE Cytoryta::Core cytoryta_doctest_main)
+    cytoryta_test_target(CytorytaTestsParallelDeterminism)
+    add_test(NAME ParallelDeterminism COMMAND CytorytaTestsParallelDeterminism --no-intro=true)
+    set_tests_properties(ParallelDeterminism PROPERTIES LABELS "determinism")
+
+    add_executable(CytorytaFuzzSmoke fuzz/fuzz_smoke.cpp)
+    target_link_libraries(CytorytaFuzzSmoke PRIVATE Cytoryta::World Cytoryta::Command cytoryta_sanitizers)
+    cytoryta_test_target(CytorytaFuzzSmoke)
+    add_test(NAME FuzzSmoke COMMAND CytorytaFuzzSmoke 20000 1)
+    add_test(NAME FuzzSmokeSeed2 COMMAND CytorytaFuzzSmoke 20000 2)
+    set_tests_properties(FuzzSmoke FuzzSmokeSeed2 PROPERTIES LABELS "fuzz")
+endif()
+
+# Genesyra (Sandbox) 의 실제 ECS 소스와 비교하는 Oracle 시험 (체크아웃이 있을 때만)
+if(CYTORYTA_SANDBOX_DIR)
+    if(NOT EXISTS "${CYTORYTA_SANDBOX_DIR}/core/ecs/Registry.hpp")
+        message(FATAL_ERROR "CYTORYTA_SANDBOX_DIR=${CYTORYTA_SANDBOX_DIR} is not a Sandbox checkout")
+    endif()
+    include("${PROJECT_SOURCE_DIR}/cmake/CytorytaSandboxEcs.cmake")
+
+    add_executable(CytorytaTestsSandboxOracle compatibility/test_sandbox_oracle.cpp)
+    target_link_libraries(CytorytaTestsSandboxOracle PRIVATE Cytoryta::Core cytoryta_sandbox_ecs cytoryta_doctest_main)
+    target_include_directories(CytorytaTestsSandboxOracle PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(CytorytaTestsSandboxOracle PRIVATE cytoryta_deterministic_fp)
+    set_target_properties(CytorytaTestsSandboxOracle PROPERTIES FOLDER "Cytoryta/Tests")
+    add_test(NAME SandboxOracle COMMAND CytorytaTestsSandboxOracle --no-intro=true)
+    set_tests_properties(SandboxOracle PROPERTIES LABELS "compatibility")
+    message(STATUS "Cytoryta: Sandbox oracle test enabled (${CYTORYTA_SANDBOX_DIR})")
+endif()
+
+# 모듈 의존 검사 (include 방향 · Axiontela 모듈 · 금지 의존 · 공개 헤더의 OS 헤더) — cmake/CytorytaModuleGraph.cmake 와 비교
+add_test(NAME ModuleDependencies
+    COMMAND ${CMAKE_COMMAND} -DCYTORYTA_ROOT=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/tools/check_module_deps.cmake)
+set_tests_properties(ModuleDependencies PROPERTIES LABELS "lint")
+add_test(NAME ModuleDependenciesSelftest
+    COMMAND ${CMAKE_COMMAND} -DCYTORYTA_ROOT=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/tools/check_module_deps_selftest.cmake)
+set_tests_properties(ModuleDependenciesSelftest PROPERTIES LABELS "lint")

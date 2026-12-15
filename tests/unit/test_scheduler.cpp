@@ -190,3 +190,67 @@ TEST_CASE("scheduler: undeclared component access is reported in Debug builds") 
     CHECK(asserts.fired() == 1);
 }
 #endif
+
+TEST_CASE("scheduler: SystemGraph detects parallelizable systems and access hazards") {
+    Scheduler s;
+    REQUIRE(s.addSystem("move").read<Velocity>().write<Position>().run([](SystemContext&) {}).has_value());
+    REQUIRE(s.addSystem("heal").write<Health>().run([](SystemContext&) {}).has_value());
+    REQUIRE(s.addSystem("audit_pos").read<Position>().run([](SystemContext&) {}).has_value());
+
+    REQUIRE(s.buildPlan().has_value());
+    const SystemGraph& g = s.graph();
+    CHECK(g.nodeCount() == 3);
+    REQUIRE(g.phases().size() == 1);
+    // move 와 heal 은 충돌이 없으므로 maxParallelism >= 2
+    CHECK(g.phases()[0].maxParallelism == 2);
+    // move(write Position) -> audit_pos(read Position) 는 AccessHazard 간선이 있어야 함
+    bool hasHazard = false;
+    for (const auto& e : g.edges()) {
+        if (e.fromExecutionIndex == 0 && e.toExecutionIndex == 2 && e.kind == SystemDependencyKind::AccessHazard) {
+            hasHazard = true;
+        }
+    }
+    CHECK(hasHazard);
+}
+
+TEST_CASE("scheduler: parallel execution via Axiontela TaskGraph respects hazards and cancellation") {
+    World w;
+    for (int i = 0; i < 200; ++i) {
+        const EntityId e = w.create();
+        w.add<Position>(e, Position{static_cast<f32>(i), 0.0f});
+        w.add<Velocity>(e, Velocity{1.0f, 2.0f});
+        w.add<Health>(e, Health{10});
+    }
+
+    Scheduler s;
+    s.setExecutionPolicy(ExecutionPolicy::Parallel);
+    std::atomic<int> phase1Done{0};
+    REQUIRE(s.addSystem("move").read<Velocity>().write<Position>().run([&](SystemContext& ctx) {
+        ctx.query<Position, const Velocity>().each([](Position& p, const Velocity& v) { p.x += v.dx; });
+        phase1Done.fetch_add(1, std::memory_order_release);
+    }).has_value());
+    REQUIRE(s.addSystem("heal").write<Health>().run([&](SystemContext& ctx) {
+        ctx.query<Health>().each([](Health& h) { h.value += 5; });
+        phase1Done.fetch_add(1, std::memory_order_release);
+    }).has_value());
+    REQUIRE(s.addSystem("verify_after_move").read<Position>().run([&](SystemContext& ctx) {
+        f32 sum = 0.0f;
+        ctx.query<const Position>().each([&](const Position& p) { sum += p.x; });
+        CHECK(sum > 0.0f);
+    }).has_value());
+
+    axiontela::JobSystem jobs(4);
+    auto r = s.update(w, RunInfo{.tick = 1, .jobs = &jobs});
+    REQUIRE(r.has_value());
+    CHECK(phase1Done.load() == 2);
+    CHECK(s.statistics().parallelPhases >= 1);
+    CHECK(s.statistics().tasksSubmitted >= 3);
+    CHECK(w.get<Health>(w.current(0)).value == 15);
+
+    // 취소 토큰 검증
+    axiontela::CancellationSource cancel;
+    cancel.requestCancel();
+    auto cancelled = s.update(w, RunInfo{.tick = 2, .jobs = &jobs, .cancel = cancel.token()});
+    REQUIRE_FALSE(cancelled.has_value());
+    CHECK(ecsErrorCode(cancelled.error()) == EcsErrorCode::Cancelled);
+}

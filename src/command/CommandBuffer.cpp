@@ -92,4 +92,20 @@ EcsResult<CommandApplyStats> CommandBuffer::apply(World& world, std::vector<Enti
     return stats;
 }
 
+void CommandBuffer::mergeFrom(CommandBuffer&& other) {
+    if (other.empty()) {
+        return;
+    }
+    const u32 offset = m_deferredCount;
+    m_commands.reserve(m_commands.size() + other.m_commands.size());
+    for (Command& c : other.m_commands) {
+        if (c.target.isDeferred()) {
+            c.target = CommandTarget(DeferredEntity{c.target.deferred().index + offset});
+        }
+        m_commands.push_back(std::move(c));
+    }
+    m_deferredCount += other.m_deferredCount;
+    other.clear();
+}
+
 } // namespace cytoryta

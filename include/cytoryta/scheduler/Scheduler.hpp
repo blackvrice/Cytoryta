@@ -32,9 +32,13 @@
 #include <utility>
 #include <vector>
 
+#include <axiontela/task/TaskScheduler.hpp>
+
 #include <cytoryta/base/Error.hpp>
+#include <cytoryta/base/Limits.hpp>
 #include <cytoryta/command/CommandBuffer.hpp>
 #include <cytoryta/component/AccessSet.hpp>
+#include <cytoryta/scheduler/SystemGraph.hpp>
 #include <cytoryta/system/System.hpp>
 #include <cytoryta/world/World.hpp>
 
@@ -44,6 +48,7 @@ struct SystemOptions {
     std::vector<std::string> before; // 이 System 이 먼저 돌아야 하는 System 이름들
     std::vector<std::string> after;  // 이 System 보다 먼저 돌아야 하는 System 이름들
     bool enabled = true;
+    axiontela::TaskPriority priority = axiontela::TaskPriority::Normal; // 병렬 실행 우선순위
     std::function<bool(const World&)> runIf; // 비어 있으면 항상
 };
 
@@ -59,6 +64,7 @@ struct RunInfo {
     axiontela::JobSystem* jobs = nullptr;
     void* userData = nullptr;
     ISystemProfiler* profiler = nullptr;
+    axiontela::CancellationToken cancel{}; // 선택: 취소 토큰
 };
 
 struct SystemStatistics {
@@ -72,6 +78,8 @@ struct SystemStatistics {
 struct SchedulerStatistics {
     u64 runs = 0;                 // run() 호출 수
     u64 planBuilds = 0;           // 실행 계획을 다시 만든 횟수
+    u64 parallelPhases = 0;       // Axiontela TaskGraph 로 병렬 실행된 Phase 수
+    u64 tasksSubmitted = 0;       // 병렬 실행에 제출된 System 작업 수
     CommandApplyStats commands{}; // 누적
     std::vector<SystemStatistics> systems; // 실행 순서
 };
@@ -111,6 +119,22 @@ public:
     }
     SystemBuilder& enabled(bool on) {
         m_options.enabled = on;
+        return *this;
+    }
+    SystemBuilder& priority(axiontela::TaskPriority p) {
+        m_options.priority = p;
+        return *this;
+    }
+    SystemBuilder& exclusive(bool on = true) {
+        m_access.setExclusive(on);
+        return *this;
+    }
+    SystemBuilder& readResource(u64 key) {
+        m_access.readResource(key);
+        return *this;
+    }
+    SystemBuilder& writeResource(u64 key) {
+        m_access.writeResource(key);
         return *this;
     }
     SystemBuilder& runIf(std::function<bool(const World&)> condition) {
@@ -160,11 +184,14 @@ public:
     [[nodiscard]] bool isEnabled(std::string_view name) const noexcept;
     void setCommandApplyPolicy(CommandApplyPolicy policy) noexcept { m_policy = policy; }
     [[nodiscard]] CommandApplyPolicy commandApplyPolicy() const noexcept { return m_policy; }
+    void setExecutionPolicy(ExecutionPolicy policy) noexcept { m_executionPolicy = policy; }
+    [[nodiscard]] ExecutionPolicy executionPolicy() const noexcept { return m_executionPolicy; }
     [[nodiscard]] usize size() const noexcept { return m_entries.size(); }
 
-    // --- 실행 계획 -----------------------------------------------------------------------------------------------
+    // --- 실행 계획 · 의존성 그래프 --------------------------------------------------------------------------------
     // 계획을 (필요하면) 다시 만든다. 순환 · 없는 이름 → 오류 (실행하지 않는다)
     EcsResult<void> buildPlan();
+    [[nodiscard]] const SystemGraph& graph() const noexcept { return m_graph; }
     // 실행 순서의 System 이름 (계획이 유효해야 한다 — 아니면 빈 목록)
     [[nodiscard]] std::vector<std::string_view> executionOrder();
     // 실행 순서 i 번째의 정보
@@ -198,14 +225,19 @@ private:
     };
 
     EcsResult<void> ensurePlan();
+    void buildDependencyGraph(const std::vector<std::vector<usize>>& explicitEdgesByEntry);
+    [[nodiscard]] bool shouldUseParallel(const RunInfo& info, const SystemPhaseBatch& batch) const noexcept;
     bool shouldRun(const Entry& e, const World& world) const;
     void runOne(Entry& e, usize executionIndex, World& world, const RunInfo& info);
+    EcsResult<void> runPhase(const SystemPhaseBatch& batch, World& world, const RunInfo& info);
     EcsResult<CommandApplyStats> applyRange(World& world, usize begin, usize end);
 
     std::vector<Entry> m_entries;   // 등록 순서
     std::vector<usize> m_plan;      // 실행 순서 → m_entries 인덱스
+    SystemGraph m_graph;
     bool m_planDirty = true;
     CommandApplyPolicy m_policy = CommandApplyPolicy::AfterAllSystems;
+    ExecutionPolicy m_executionPolicy = ExecutionPolicy::Auto;
     std::vector<std::pair<PhaseId, std::string>> m_phaseNames;
     SchedulerStatistics m_stats;
 };

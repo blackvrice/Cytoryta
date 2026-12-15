@@ -1,22 +1,15 @@
 # Cytoryta
 
-Cytoryta is a standalone C++23 Entity Component System SDK, version 0.1.0, under the MIT license.
+Cytoryta is a standalone C++23 Entity Component System SDK, version 0.3.0, under the MIT license.
 
-It started as the ECS of the Genesyra (Sandbox) game. That code was moved here, the game-specific parts were left behind, and the rest was generalised. Its behaviour stays identical to the original:
-- entity ids;
-- iteration order;
-- command buffer results;
-- component hashes;
-- random streams.
-
-The oracle tests compare it against the real Sandbox sources.
+It started as the ECS of the Genesyra (Sandbox) game and evolved into a general-purpose, data-oriented, high-performance ECS SDK supporting both Genesyra-compatible Paged Sparse-set storage (`LegacySparseSet`) and cache-friendly SoA Archetype/Chunk storage (`Archetype`), along with `TaskGraph`-based parallel system scheduling and deterministic parallel execution.
 
 | | |
 |---|---|
-| Required dependency | [Axiontela](https://github.com/blackvrice/Axiontela) 0.1.0: binary package, version and SHA-256 pinned in `cytoryta.lock.json` |
-| Optional | Serivexa: only for a future Serialization module; not linked in 0.1 |
+| Required dependency | [Axiontela](https://github.com/blackvrice/Axiontela) 0.3.0 (pinned in `cytoryta.lock.json`; `SYSTEM` or `SOURCE` mode until public 0.3.0 release assets are published) |
+| Optional | Serivexa: only for the planned `Cytoryta::Serialization` module (v0.5); not linked in 0.3 |
 | Modules | Base · Entity · Component · Storage · Query · World · Command · System · Scheduler · Determinism · Simulation · Diagnostics |
-| Platforms | Windows x64 MSVC: built, tested and packaged. Linux and macOS: CI configuration only, not verified on a real machine |
+| Platforms | Windows x64 MSVC: built, tested (Debug, Release, ASan, Sandbox Oracle, Parallel Determinism), packaged and consumer-verified. Linux and macOS: CI configuration only, not verified on a real machine |
 
 ```cpp
 cytoryta::World world;

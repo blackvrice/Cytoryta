@@ -228,9 +228,119 @@ EcsResult<void> Scheduler::ensurePlan() {
         return makeEcsError(EcsErrorCode::DependencyCycle, "system order constraints form a cycle among: " + names);
     }
     m_plan = std::move(plan);
+    buildDependencyGraph(out);
     m_planDirty = false;
     ++m_stats.planBuilds;
     return {};
+}
+
+void Scheduler::buildDependencyGraph(const std::vector<std::vector<usize>>& explicitEdgesByEntry) {
+    m_graph.clear();
+    const usize n = m_plan.size();
+    if (n == 0) {
+        return;
+    }
+
+    std::vector<usize> entryToExec(n, 0);
+    m_graph.m_nodes.reserve(n);
+    for (usize k = 0; k < n; ++k) {
+        const Entry& e = m_entries[m_plan[k]];
+        entryToExec[m_plan[k]] = k;
+        m_graph.m_nodes.push_back(SystemGraphNode{
+            .executionIndex = k,
+            .systemId = e.id,
+            .name = e.system->name(),
+            .phase = e.phase,
+            .exclusive = e.access.isExclusive(),
+            .level = 0,
+        });
+    }
+
+    // Phase 구간 분할
+    usize phaseBegin = 0;
+    while (phaseBegin < n) {
+        const PhaseId phase = m_entries[m_plan[phaseBegin]].phase;
+        usize phaseEnd = phaseBegin + 1;
+        while (phaseEnd < n && m_entries[m_plan[phaseEnd]].phase == phase) {
+            ++phaseEnd;
+        }
+
+        const usize pLen = phaseEnd - phaseBegin;
+        // 중복 간선 방지 행렬 (Phase 내 노드 수 기준)
+        std::vector<u8> hasEdge(pLen * pLen, 0);
+        auto markEdge = [&](usize uExec, usize vExec, SystemDependencyKind kind) {
+            const usize lu = uExec - phaseBegin;
+            const usize lv = vExec - phaseBegin;
+            if (lu < lv && hasEdge[lu * pLen + lv] == 0) {
+                hasEdge[lu * pLen + lv] = 1;
+                m_graph.m_edges.push_back(SystemGraphEdge{uExec, vExec, kind});
+            }
+        };
+
+        // 1) 명시적 before/after 간선
+        for (usize uExec = phaseBegin; uExec < phaseEnd; ++uExec) {
+            const usize uEntry = m_plan[uExec];
+            for (const usize vEntry : explicitEdgesByEntry[uEntry]) {
+                const usize vExec = entryToExec[vEntry];
+                if (vExec >= phaseBegin && vExec < phaseEnd) {
+                    markEdge(uExec, vExec, SystemDependencyKind::Explicit);
+                }
+            }
+        }
+
+        // 2) AccessSet 충돌 기반 Hazard 간선 (결정론적 순서 i < j 방향)
+        for (usize i = phaseBegin; i < phaseEnd; ++i) {
+            const AccessSet& ai = m_entries[m_plan[i]].access;
+            for (usize j = i + 1; j < phaseEnd; ++j) {
+                if (hasEdge[(i - phaseBegin) * pLen + (j - phaseBegin)] != 0) {
+                    continue;
+                }
+                const AccessSet& aj = m_entries[m_plan[j]].access;
+                if (ai.conflictsWith(aj)) {
+                    markEdge(i, j, SystemDependencyKind::AccessHazard);
+                }
+            }
+        }
+
+        // 3) 위상 깊이(level) 및 최대 병렬도 계산
+        std::vector<u32> levelCounts;
+        for (usize i = phaseBegin; i < phaseEnd; ++i) {
+            const u32 lv = m_graph.m_nodes[i].level;
+            if (lv >= levelCounts.size()) {
+                levelCounts.resize(lv + 1, 0);
+            }
+            ++levelCounts[lv];
+            for (usize j = i + 1; j < phaseEnd; ++j) {
+                if (hasEdge[(i - phaseBegin) * pLen + (j - phaseBegin)] != 0) {
+                    m_graph.m_nodes[j].level = std::max(m_graph.m_nodes[j].level, lv + 1);
+                }
+            }
+        }
+        u32 maxPar = 1;
+        for (const u32 c : levelCounts) {
+            maxPar = std::max(maxPar, c);
+        }
+        m_graph.m_phases.push_back(SystemPhaseBatch{
+            .phase = phase,
+            .beginExecutionIndex = phaseBegin,
+            .endExecutionIndex = phaseEnd,
+            .maxParallelism = maxPar,
+        });
+        phaseBegin = phaseEnd;
+    }
+}
+
+bool Scheduler::shouldUseParallel(const RunInfo& info, const SystemPhaseBatch& batch) const noexcept {
+    if (m_executionPolicy == ExecutionPolicy::Sequential) {
+        return false;
+    }
+    if (info.jobs == nullptr || info.jobs->workerCount() == 0) {
+        return false;
+    }
+    if (m_policy == CommandApplyPolicy::AfterEachSystem) {
+        return false;
+    }
+    return batch.maxParallelism > 1;
 }
 
 std::vector<std::string_view> Scheduler::executionOrder() {
@@ -302,18 +412,96 @@ void Scheduler::runOne(Entry& e, usize executionIndex, World& world, const RunIn
     e.lastCommandCount = e.commands.commandCount();
 }
 
+EcsResult<void> Scheduler::runPhase(const SystemPhaseBatch& batch, World& world, const RunInfo& info) {
+    if (info.cancel.isCancelled()) {
+        return makeEcsError(EcsErrorCode::Cancelled, "Scheduler execution cancelled");
+    }
+
+    if (!shouldUseParallel(info, batch)) {
+        for (usize k = batch.beginExecutionIndex; k < batch.endExecutionIndex; ++k) {
+            if (info.cancel.isCancelled()) {
+                return makeEcsError(EcsErrorCode::Cancelled, "Scheduler execution cancelled");
+            }
+            Entry& e = m_entries[m_plan[k]];
+            if (!shouldRun(e, world)) {
+                ++e.skipped;
+                continue;
+            }
+            runOne(e, k, world, info);
+        }
+        return {};
+    }
+
+    const usize count = batch.endExecutionIndex - batch.beginExecutionIndex;
+    std::vector<u8> active(count, 0);
+    usize activeCount = 0;
+    for (usize i = 0; i < count; ++i) {
+        Entry& e = m_entries[m_plan[batch.beginExecutionIndex + i]];
+        if (shouldRun(e, world)) {
+            active[i] = 1;
+            ++activeCount;
+        } else {
+            ++e.skipped;
+        }
+    }
+    if (activeCount == 0) {
+        return {};
+    }
+    if (activeCount == 1) {
+        for (usize i = 0; i < count; ++i) {
+            if (active[i] != 0) {
+                const usize k = batch.beginExecutionIndex + i;
+                runOne(m_entries[m_plan[k]], k, world, info);
+                break;
+            }
+        }
+        return {};
+    }
+
+    // Axiontela TaskGraph 로 Phase 내 충돌 없는 System 들을 병렬 실행
+    axiontela::TaskGraph taskGraph;
+    for (usize i = 0; i < count; ++i) {
+        const usize k = batch.beginExecutionIndex + i;
+        Entry& e = m_entries[m_plan[k]];
+        if (active[i] != 0) {
+            (void)taskGraph.addNode([this, &e, k, &world, &info]() { runOne(e, k, world, info); }, e.options.priority);
+        } else {
+            // 비활성 노드는 빈 no-op 노드로 두어 추이적 의존성(a -> skipped -> b)을 보존한다
+            (void)taskGraph.addNode({}, e.options.priority);
+        }
+    }
+    for (const SystemGraphEdge& edge : m_graph.edges()) {
+        if (edge.fromExecutionIndex >= batch.beginExecutionIndex && edge.toExecutionIndex < batch.endExecutionIndex) {
+            const auto u = static_cast<axiontela::TaskNodeId>(edge.fromExecutionIndex - batch.beginExecutionIndex);
+            const auto v = static_cast<axiontela::TaskNodeId>(edge.toExecutionIndex - batch.beginExecutionIndex);
+            (void)taskGraph.addDependency(u, v);
+        }
+    }
+
+    ++m_stats.parallelPhases;
+    m_stats.tasksSubmitted += activeCount;
+
+    // Phase 전체 실행 동안 World 구조 변경을 잠가 병렬 System 간 구조 안정성 보장
+    const StructuralLockGuard phaseLock(world.structuralState());
+    auto res = taskGraph.run(*info.jobs, info.cancel);
+    if (!res) {
+        if (res.error().code == ErrorCode::Cancelled) {
+            return makeEcsError(EcsErrorCode::Cancelled, "Scheduler TaskGraph cancelled");
+        }
+        return std::unexpected(std::move(res.error()));
+    }
+    return {};
+}
+
 EcsResult<void> Scheduler::run(World& world, const RunInfo& info) {
     if (auto r = ensurePlan(); !r) {
         return r;
     }
     ++m_stats.runs;
-    for (usize k = 0; k < m_plan.size(); ++k) {
-        Entry& e = m_entries[m_plan[k]];
-        if (!shouldRun(e, world)) {
-            ++e.skipped;
-            continue;
+    for (const SystemPhaseBatch& batch : m_graph.phases()) {
+        if (auto r = runPhase(batch, world, info); !r) {
+            return r;
         }
-        runOne(e, k, world, info);
     }
     return {};
 }
@@ -354,26 +542,35 @@ EcsResult<CommandApplyStats> Scheduler::update(World& world, const RunInfo& info
     }
     ++m_stats.runs;
     CommandApplyStats total;
-    usize phaseBegin = 0;
+    if (m_policy == CommandApplyPolicy::AfterEachPhase) {
+        for (const SystemPhaseBatch& batch : m_graph.phases()) {
+            if (auto r = runPhase(batch, world, info); !r) {
+                return std::unexpected(std::move(r.error()));
+            }
+            auto applied = applyRange(world, batch.beginExecutionIndex, batch.endExecutionIndex);
+            if (!applied) {
+                return applied;
+            }
+            total += *applied;
+        }
+        return total;
+    }
+    // AfterEachSystem: 매 System 직후 명령을 적용해야 하므로 순차 실행
     for (usize k = 0; k < m_plan.size(); ++k) {
+        if (info.cancel.isCancelled()) {
+            return makeEcsError(EcsErrorCode::Cancelled, "Scheduler execution cancelled");
+        }
         Entry& e = m_entries[m_plan[k]];
         if (shouldRun(e, world)) {
             runOne(e, k, world, info);
         } else {
             ++e.skipped;
         }
-        const bool lastOfPhase = k + 1 == m_plan.size() || m_entries[m_plan[k + 1]].phase != e.phase;
-        if (m_policy == CommandApplyPolicy::AfterEachSystem || lastOfPhase) {
-            const usize from = m_policy == CommandApplyPolicy::AfterEachSystem ? k : phaseBegin;
-            auto r = applyRange(world, from, k + 1);
-            if (!r) {
-                return r;
-            }
-            total += *r;
+        auto r = applyRange(world, k, k + 1);
+        if (!r) {
+            return r;
         }
-        if (lastOfPhase) {
-            phaseBegin = k + 1;
-        }
+        total += *r;
     }
     return total;
 }

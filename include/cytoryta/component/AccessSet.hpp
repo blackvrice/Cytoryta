@@ -20,9 +20,14 @@
 namespace cytoryta::inline CYTORYTA_ABI_NAMESPACE {
 
 struct AccessSet {
-    bool restricted = false;     // false = 선언 없음 (무엇이든)
-    std::vector<StableId> reads; // 읽기만
-    std::vector<StableId> writes;
+    bool restricted = false;      // false = 선언 없음 (무엇이든 — 보수적으로 Exclusive)
+    bool exclusive = false;       // true = 다른 모든 System 과 충돌 (순차 실행 강제)
+    bool structural = false;      // true = 구조 변경 의도 표시
+    bool externalState = false;   // true = 외부 상태 접근 (병렬 실행 금지)
+    std::vector<StableId> reads;  // 컴포넌트 읽기
+    std::vector<StableId> writes; // 컴포넌트 쓰기
+    std::vector<u64> resourceReads;  // 리소스 읽기 ID
+    std::vector<u64> resourceWrites; // 리소스 쓰기 ID
 
     [[nodiscard]] static AccessSet declare() {
         AccessSet a;
@@ -41,6 +46,14 @@ struct AccessSet {
         (writes.push_back(stableIdOf<T>), ...);
         return *this;
     }
+    template <Component... T>
+    AccessSet& optionalRead() {
+        return read<T...>();
+    }
+    template <Component... T>
+    AccessSet& optionalWrite() {
+        return write<T...>();
+    }
     AccessSet& readId(StableId id) {
         restricted = true;
         reads.push_back(id);
@@ -51,15 +64,45 @@ struct AccessSet {
         writes.push_back(id);
         return *this;
     }
+    AccessSet& readResource(u64 resourceKey) {
+        restricted = true;
+        resourceReads.push_back(resourceKey);
+        return *this;
+    }
+    AccessSet& writeResource(u64 resourceKey) {
+        restricted = true;
+        resourceWrites.push_back(resourceKey);
+        return *this;
+    }
+    AccessSet& setExclusive(bool on = true) noexcept {
+        exclusive = on;
+        return *this;
+    }
+    AccessSet& setStructural(bool on = true) noexcept {
+        structural = on;
+        return *this;
+    }
+    AccessSet& setExternalState(bool on = true) noexcept {
+        externalState = on;
+        return *this;
+    }
+
+    [[nodiscard]] bool isExclusive() const noexcept { return !restricted || exclusive || externalState; }
     [[nodiscard]] bool canWrite(StableId id) const noexcept {
         return !restricted || std::ranges::find(writes, id) != writes.end();
     }
     [[nodiscard]] bool canRead(StableId id) const noexcept {
         return canWrite(id) || std::ranges::find(reads, id) != reads.end();
     }
-    // 두 선언이 같은 컴포넌트를 동시에 만져도 되는가 (읽기+읽기만 허용). 선언 없는 쪽이 있으면 충돌로 본다.
+    [[nodiscard]] bool canWriteResource(u64 key) const noexcept {
+        return !restricted || std::ranges::find(resourceWrites, key) != resourceWrites.end();
+    }
+    [[nodiscard]] bool canReadResource(u64 key) const noexcept {
+        return canWriteResource(key) || std::ranges::find(resourceReads, key) != resourceReads.end();
+    }
+    // 두 선언이 같은 컴포넌트/리소스를 동시에 만져도 되는가 (읽기+읽기만 허용). 선언 없거나 exclusive 면 충돌.
     [[nodiscard]] bool conflictsWith(const AccessSet& other) const noexcept {
-        if (!restricted || !other.restricted) {
+        if (isExclusive() || other.isExclusive()) {
             return true;
         }
         for (const StableId w : writes) {
@@ -69,6 +112,16 @@ struct AccessSet {
         }
         for (const StableId w : other.writes) {
             if (canRead(w)) {
+                return true;
+            }
+        }
+        for (const u64 rw : resourceWrites) {
+            if (other.canReadResource(rw)) {
+                return true;
+            }
+        }
+        for (const u64 rw : other.resourceWrites) {
+            if (canReadResource(rw)) {
                 return true;
             }
         }

@@ -110,6 +110,9 @@ public:
     // (상쇄 · 한도 실패는 kNullEntity).
     EcsResult<CommandApplyStats> apply(World& world, std::vector<EntityId>* resolvedOut = nullptr);
 
+    // other 의 명령들을 이 버퍼 뒤에 병합한다 (other 의 DeferredEntity 인덱스를 자동 리매핑).
+    void mergeFrom(CommandBuffer&& other);
+
     [[nodiscard]] bool empty() const noexcept { return m_commands.empty(); }
     [[nodiscard]] usize commandCount() const noexcept { return m_commands.size(); }
     [[nodiscard]] usize deferredCount() const noexcept { return m_deferredCount; }

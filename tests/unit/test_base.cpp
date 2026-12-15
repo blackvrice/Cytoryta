@@ -26,8 +26,8 @@ TEST_CASE("error: a foreign Axiontela error maps to None") {
 
 TEST_CASE("version: generated header matches the project version") {
     CHECK(CYTORYTA_VERSION_MAJOR == 0);
-    CHECK(CYTORYTA_VERSION_MINOR == 2);
-    CHECK(std::string_view(CYTORYTA_VERSION_STRING) == "0.2.0");
+    CHECK(CYTORYTA_VERSION_MINOR == 3);
+    CHECK(std::string_view(CYTORYTA_VERSION_STRING) == "0.3.0");
     CHECK(std::string_view(kAxiontelaVersionString) == "0.3.0");
     CHECK(EcsLimits::kMaxEntitySlots == 0xFFFF'FFFEu);
 }

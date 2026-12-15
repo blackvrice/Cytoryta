@@ -3,6 +3,7 @@
 #include <vector>
 
 #include <cytoryta/command/CommandBuffer.hpp>
+#include <cytoryta/command/ParallelCommandBuffer.hpp>
 
 #include "support/TestComponents.hpp"
 
@@ -119,4 +120,25 @@ TEST_CASE("command buffer: stats accumulate") {
     CHECK(a.created == 4);
     CHECK(a.destroyed == 2);
     CHECK(a.skipped == 4);
+}
+
+TEST_CASE("command buffer: ParallelCommandBuffer merges deterministically by logicalOrderKey") {
+    World w;
+    ParallelCommandBuffer pcmd;
+    // 역순으로 기록해도 logicalOrderKey 오름차순으로 병합되어야 한다
+    for (int k = 9; k >= 0; --k) {
+        CommandBuffer& writer = pcmd.writerFor(static_cast<u64>(k));
+        const DeferredEntity e = writer.create();
+        writer.add(e, Position{static_cast<f32>(k), 0.0f});
+    }
+    auto stats = pcmd.apply(w);
+    REQUIRE(stats.has_value());
+    CHECK(stats->created == 10);
+    CHECK(w.aliveCount() == 10);
+    // 슬롯 0..9 에 정확히 Position{0} .. Position{9} 가 생성되어야 함
+    for (u32 i = 0; i < 10; ++i) {
+        const EntityId e = w.current(i);
+        REQUIRE(e.valid());
+        CHECK(w.get<Position>(e).x == static_cast<f32>(i));
+    }
 }

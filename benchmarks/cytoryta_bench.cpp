@@ -139,6 +139,49 @@ void archetypeIterate(Context& ctx, int n, cytoryta::usize chunkBytes) {
                 chunkBytes / 1024, nsChunk);
 }
 
+// Parallel System Scheduler 확장성 벤치마크 (충돌 없는 4개 System 병렬 실행)
+void parallelScheduler(Context& ctx, int n) {
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    for (const unsigned workers : {0u, 2u, 4u, hw > 1 ? hw - 1 : 1u}) {
+        cytoryta::World w;
+        populate<CytorytaBackend>(w, n, 4);
+        cytoryta::Scheduler s;
+        s.setExecutionPolicy(workers == 0 ? cytoryta::ExecutionPolicy::Sequential : cytoryta::ExecutionPolicy::Parallel);
+        auto work1 = [](float& v) {
+            for (int k = 0; k < 16; ++k) {
+                v = v * 0.999f + 0.001f;
+            }
+        };
+        (void)s.addSystem("sysA").write<BA>().run([&](cytoryta::SystemContext& sc) {
+            sc.query<BA>().each([&](BA& a) { work1(a.x); work1(a.y); });
+        });
+        (void)s.addSystem("sysB").write<BB>().run([&](cytoryta::SystemContext& sc) {
+            sc.query<BB>().each([&](BB& b) { work1(b.x); work1(b.y); });
+        });
+        (void)s.addSystem("sysC").write<BC>().run([&](cytoryta::SystemContext& sc) {
+            sc.query<BC>().each([&](BC& c) { work1(c.x); });
+        });
+        (void)s.addSystem("sysD").write<BD>().run([&](cytoryta::SystemContext& sc) {
+            sc.query<BD>().each([&](BD& d) { work1(d.y); });
+        });
+
+        axiontela::JobSystem jobs(workers);
+        const int ticks = ctx.quick ? 2 : 20;
+        const auto samples = measure(ctx.repeats, [&] {
+            for (int t = 0; t < ticks; ++t) {
+                (void)s.update(w, cytoryta::RunInfo{.tick = static_cast<cytoryta::Tick>(t),
+                                                    .jobs = workers == 0 ? nullptr : &jobs});
+            }
+            doNotOptimize(w);
+        });
+        const double ns = median(samples) / (static_cast<double>(ticks) * n);
+        ctx.results.push_back({"cytoryta", "scheduler.parallel", std::format("entities={} workers={}", n, workers),
+                               "ns_per_entity", ns});
+        std::printf("  %-9s %-16s entities=%-6d workers=%-3u  %8.2f ns/entity\n", "cytoryta", "scheduler.parallel", n,
+                    workers, ns);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -158,6 +201,7 @@ int main(int argc, char** argv) {
         churn<CytorytaBackend>(ctx, n);
     }
     parallel(ctx, ctx.quick ? 10000 : 200000);
+    parallelScheduler(ctx, ctx.quick ? 10000 : 100000);
     scheduler(ctx);
     for (const int n : sizes(ctx)) {
         worldHash(ctx, n);

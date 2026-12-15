@@ -185,6 +185,34 @@ public:
                                [&](usize b, usize e) { runRange(d, b, e, fn); });
     }
 
+    // 결정론적 병렬 축약 (Axiontela parallelReduce — 청크 순서대로 reduceFn 결합).
+    // mapFn(T& acc, EntityId, components...) 또는 mapFn(T& acc, components...) 형태로 부분 누적을 수행한다.
+    template <class T, class MapFn, class ReduceFn>
+    [[nodiscard]] T parallelReduce(axiontela::JobSystem* jobs, usize minPerChunk, T identity, MapFn&& mapFn,
+                                   ReduceFn&& reduceFn) const {
+        const ComponentPoolBase* d = driver();
+        if (d == nullptr) {
+            return identity;
+        }
+        const StructuralLockGuard lock(*m_state);
+        return axiontela::parallelReduce(
+            jobs, d->size(), std::max<usize>(1, minPerChunk), identity,
+            [&](usize b, usize e) {
+                T local = identity;
+                Indices idx{};
+                for (usize i = b; i < e; ++i) {
+                    const EntityId ent = d->entityAt(i);
+                    if (!matches(ent, idx)) {
+                        continue;
+                    }
+                    auto vals = deref(ent, idx, std::index_sequence_for<Access...>{});
+                    invokeReduce(mapFn, local, vals, std::make_index_sequence<std::tuple_size_v<value_type>>{});
+                }
+                return local;
+            },
+            std::forward<ReduceFn>(reduceFn));
+    }
+
     // 결과 개수 (순회해서 센다. 쓰기 표시는 하지 않는다)
     [[nodiscard]] usize count() const {
         const ComponentPoolBase* d = driver();
@@ -227,6 +255,16 @@ private:
             static_assert(std::is_invocable_v<Fn&, std::tuple_element_t<K, value_type>...>,
                           "query callback must take (EntityId, components...) or (components...)");
             fn(std::get<K>(v)...);
+        }
+    }
+    template <class Fn, class Acc, usize First, usize... K>
+    static void invokeReduce(Fn& fn, Acc& acc, value_type& v, std::index_sequence<First, K...>) {
+        if constexpr (std::is_invocable_v<Fn&, Acc&, EntityId, std::tuple_element_t<K, value_type>...>) {
+            fn(acc, std::get<First>(v), std::get<K>(v)...);
+        } else {
+            static_assert(std::is_invocable_v<Fn&, Acc&, std::tuple_element_t<K, value_type>...>,
+                          "parallelReduce map callback must take (Acc&, EntityId, components...) or (Acc&, components...)");
+            fn(acc, std::get<K>(v)...);
         }
     }
 

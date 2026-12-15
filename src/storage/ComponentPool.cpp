@@ -209,8 +209,8 @@ EcsResult<void> ComponentPoolTable::validate() const {
 // StructuralState
 
 void StructuralState::accessViolation(StableId component, std::string_view name, bool write) const noexcept {
-    logError("access", std::format("system '{}' {} '{}' ({:016x}) without declaring it in its AccessSet", m_guardWho,
-                                   write ? "writes" : "reads", name, component));
+    logError("access", std::format("system '{}' {} '{}' ({:016x}) without declaring it in its AccessSet",
+                                   accessGuardOwner(), write ? "writes" : "reads", name, component));
     CYTORYTA_ASSERT(false, "system accessed a component it did not declare in its AccessSet");
 }
 

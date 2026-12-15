@@ -20,6 +20,7 @@
 
 #include <cytoryta/base/Error.hpp>
 #include <cytoryta/component/Component.hpp>
+#include <cytoryta/component/ComponentLifecycle.hpp>
 #include <cytoryta/component/HashVisitor.hpp>
 #include <cytoryta/component/Reflection.hpp>
 
@@ -51,6 +52,7 @@ struct ComponentDescriptor {
     bool defaultConstructible = false;
     bool reflectable = false;          // reflect() 가 있다 (또는 빈 타입)
     ComponentHashFn hash = nullptr;    // reflectable 일 때만
+    ComponentLifecycle lifecycle{};    // 타입 소거된 생성/이동/복사/소멸 테이블
     std::vector<FieldDescriptor> fields; // reflect 순서
 
     [[nodiscard]] const FieldDescriptor* findField(std::string_view fieldName) const noexcept {
@@ -127,6 +129,7 @@ public:
         d.triviallyCopyable = std::is_trivially_copyable_v<T>;
         d.copyable = std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T>;
         d.defaultConstructible = std::is_default_constructible_v<T>;
+        d.lifecycle = ComponentLifecycle::of<T>();
         if constexpr (Reflectable<T>) {
             d.reflectable = true;
             d.hash = [](const void* c, axiontela::Fnv1a64& h) { hashComponent(h, *static_cast<const T*>(c)); };
@@ -139,8 +142,12 @@ public:
         return insert(std::move(d));
     }
 
+    // 런타임 동적 컴포넌트 등록 (typeId 가 kInvalidComponentTypeId 면 새 ID 를 할당한다).
+    EcsResult<ComponentTypeId> registerRuntime(ComponentDescriptor descriptor);
+
     [[nodiscard]] const ComponentDescriptor* find(StableId id) const noexcept;
     [[nodiscard]] const ComponentDescriptor* find(std::string_view name) const noexcept;
+    [[nodiscard]] const ComponentDescriptor* findByTypeId(ComponentTypeId typeId) const noexcept;
     template <Component T>
     [[nodiscard]] const ComponentDescriptor* find() const noexcept {
         return find(stableIdOf<T>);

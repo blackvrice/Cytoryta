@@ -207,3 +207,42 @@ TEST_CASE("world: move keeps the id and entities") {
     CHECK(b.id() == id);
     CHECK(b.has<Health>(e));
 }
+
+TEST_CASE("world: Archetype storage policy end-to-end and batch operations") {
+    World w(WorldOptions{.storagePolicy = StoragePolicy::Archetype, .chunkBytes = 4096});
+    CHECK(w.storagePolicy() == StoragePolicy::Archetype);
+
+    std::vector<EntityId> entities;
+    REQUIRE(w.createMany(200, entities).has_value());
+    CHECK(w.addBatch<Position>(entities, Position{1.0f, 2.0f}) == 200);
+    CHECK(w.addBatch<Velocity>(entities, Velocity{3.0f, 4.0f}) == 200);
+    CHECK(w.count<Position>() == 200);
+    CHECK(w.structuralVersion() > 0);
+
+    w.archetypeQuery<Position, const Velocity>().each([](Position& p, const Velocity& v) {
+        p.x += v.dx;
+        p.y += v.dy;
+    });
+    CHECK(w.get<Position>(entities[0]) == Position{4.0f, 6.0f});
+    CHECK(w.removeBatch<Velocity>(entities) == 200);
+    CHECK(w.count<Velocity>() == 0);
+    CHECK(w.validate().has_value());
+
+    const WorldStatistics st = w.statistics();
+    CHECK(st.storagePolicy == StoragePolicy::Archetype);
+    CHECK(st.archetypeCount >= 3);
+    CHECK(st.chunkCount >= 1);
+    CHECK(st.trackedMemoryBytes > 0);
+    CHECK(st.queryCacheMisses >= 1);
+}
+
+TEST_CASE("world: MemoryBudget enforces allocation cap in Archetype mode") {
+    // 8 KiB 예산으로 16 KiB 청크 할당 시도 시 std::bad_alloc 발생 및 예산 추적 확인
+    World w(WorldOptions{
+        .storagePolicy = StoragePolicy::Archetype,
+        .chunkBytes = 16 * 1024,
+        .memoryBudget = MemoryBudget{.maxBytes = 8 * 1024, .enforce = true},
+    });
+    CHECK(w.memoryBudget().maxBytes == 8 * 1024);
+    CHECK_THROWS_AS((void)w.create(), std::bad_alloc);
+}

@@ -91,6 +91,54 @@ void worldHash(Context& ctx, int n) {
     std::printf("  %-9s %-16s entities=%-6d hashed=2      %8.2f ns/entity\n", "cytoryta", "world.hash", n, ns);
 }
 
+// Archetype SoA 순회 및 Chunk 크기별 벤치마크
+void archetypeIterate(Context& ctx, int n, cytoryta::usize chunkBytes) {
+    cytoryta::World w(cytoryta::WorldOptions{
+        .reserveEntities = static_cast<cytoryta::usize>(n),
+        .storagePolicy = cytoryta::StoragePolicy::Archetype,
+        .chunkBytes = chunkBytes,
+    });
+    std::vector<cytoryta::EntityId> ids;
+    (void)w.createMany(static_cast<cytoryta::usize>(n), ids);
+    w.addBatch<BA>(ids, BA{1.0f, 2.0f});
+    w.addBatch<BB>(ids, BB{0.5f, -0.5f});
+
+    const int passes = ctx.quick ? 5 : (n <= 10000 ? 500 : 100);
+    const auto samplesEach = measure(ctx.repeats, [&] {
+        for (int p = 0; p < passes; ++p) {
+            w.archetypeQuery<BA, const BB>().each([](BA& a, const BB& b) {
+                a.x += b.x;
+                a.y += b.y;
+            });
+        }
+        doNotOptimize(w);
+    });
+    const double nsEach = median(samplesEach) / (static_cast<double>(passes) * n);
+    ctx.results.push_back({"cytoryta", "archetype.each",
+                           std::format("entities={} chunk={}KiB", n, chunkBytes / 1024), "ns_per_entity", nsEach});
+    std::printf("  %-9s %-16s entities=%-6d chunk=%2zuKiB  %8.2f ns/entity\n", "cytoryta", "archetype.each", n,
+                chunkBytes / 1024, nsEach);
+
+    const auto samplesChunk = measure(ctx.repeats, [&] {
+        for (int p = 0; p < passes; ++p) {
+            w.archetypeQuery<BA, const BB>().eachChunk([](cytoryta::ChunkView view) {
+                auto a = view.mutableColumn<BA>();
+                auto b = view.column<BB>();
+                for (cytoryta::usize i = 0; i < a.size(); ++i) {
+                    a[i].x += b[i].x;
+                    a[i].y += b[i].y;
+                }
+            });
+        }
+        doNotOptimize(w);
+    });
+    const double nsChunk = median(samplesChunk) / (static_cast<double>(passes) * n);
+    ctx.results.push_back({"cytoryta", "archetype.chunk",
+                           std::format("entities={} chunk={}KiB", n, chunkBytes / 1024), "ns_per_entity", nsChunk});
+    std::printf("  %-9s %-16s entities=%-6d chunk=%2zuKiB  %8.2f ns/entity\n", "cytoryta", "archetype.chunk", n,
+                chunkBytes / 1024, nsChunk);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -102,6 +150,9 @@ int main(int argc, char** argv) {
             iterate<CytorytaBackend>(ctx, n, comps);
             iterate<CytorytaEachBackend>(ctx, n, comps);
         }
+    }
+    for (const cytoryta::usize chunkKiB : {4u, 8u, 16u, 32u, 64u}) {
+        archetypeIterate(ctx, ctx.quick ? 10000 : 50000, chunkKiB * 1024);
     }
     for (const int n : sizes(ctx)) {
         churn<CytorytaBackend>(ctx, n);

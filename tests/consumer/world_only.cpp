@@ -12,7 +12,8 @@ struct Hp {
 CYTORYTA_COMPONENT(Hp, "consumer.hp", 1, cytoryta::ComponentFlags::None);
 
 int main() {
-    if (std::string_view(CYTORYTA_VERSION_STRING) != "0.1.0") {
+    if (CYTORYTA_VERSION_MAJOR != 0 || CYTORYTA_VERSION_MINOR < 2 ||
+        std::string_view(CYTORYTA_AXIONTELA_VERSION) != "0.3.0") {
         std::puts("unexpected version");
         return 1;
     }

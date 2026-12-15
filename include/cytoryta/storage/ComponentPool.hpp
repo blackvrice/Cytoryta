@@ -78,11 +78,23 @@ public:
     // src 의 값을 dst 에 복사해 붙인다 (dst 에 있으면 교체). 복사할 수 없는 타입이거나 src 에 없으면 false.
     virtual bool copyValue(EntityId src, EntityId dst, Tick tick) = 0;
     virtual void reserve(usize count) = 0;
+    // 빈 sparse 페이지 해제 및 내부 배열 축소 (메모리 단편화 해소)
+    virtual void shrinkToFit() = 0;
+    // 대량 제거 (실제 제거된 수 반환)
+    virtual usize removeBatch(std::span<const EntityId> entities) {
+        usize removed = 0;
+        for (const EntityId e : entities) {
+            removed += remove(e) ? 1u : 0u;
+        }
+        return removed;
+    }
     // 할당된 바이트 (용량 기준 — 값 배열 · 인덱스 배열 · sparse 페이지)
     [[nodiscard]] virtual usize memoryBytes() const noexcept = 0;
+    [[nodiscard]] virtual usize usedBytes() const noexcept = 0;
     [[nodiscard]] EcsResult<void> validate() const;
 
     [[nodiscard]] usize size() const noexcept { return m_dense.size(); }
+    [[nodiscard]] usize capacity() const noexcept { return m_dense.capacity(); }
     [[nodiscard]] bool empty() const noexcept { return m_dense.empty(); }
     [[nodiscard]] std::span<const EntityId> entities() const noexcept { return m_dense; }
     [[nodiscard]] EntityId entityAt(usize i) const noexcept { return m_dense[i]; }
@@ -174,6 +186,7 @@ protected:
         m_changed.reserve(count);
         m_added.reserve(count);
     }
+    void shrinkIndexArrays();
     [[nodiscard]] usize indexMemoryBytes() const noexcept {
         return m_dense.capacity() * sizeof(EntityId) + m_changed.capacity() * sizeof(Tick) +
                m_added.capacity() * sizeof(Tick) + m_sparse.capacity() * sizeof(std::unique_ptr<Page>) +
@@ -323,6 +336,33 @@ public:
             return m_data;
         }
     }
+    // 연속 값 배열 쓰기 접근 (배치 처리용). 모든 원소의 changed 틱을 갱신한다.
+    [[nodiscard]] std::span<T> mutableData(Tick tick) noexcept {
+        if constexpr (kTag) {
+            (void)tick;
+            return {};
+        } else {
+            std::fill(m_changed.begin(), m_changed.end(), tick);
+            return m_data;
+        }
+    }
+    // 대량 삽입 (이미 존재하는 엔티티는 건너뜀). 추가된 수 반환.
+    usize emplaceBatch(std::span<const EntityId> entities, Tick tick, const T& value)
+        requires(std::is_copy_constructible_v<T>)
+    {
+        if (entities.empty()) {
+            return 0;
+        }
+        reserve(m_dense.size() + entities.size());
+        usize inserted = 0;
+        for (const EntityId e : entities) {
+            if (!contains(e)) {
+                emplace(e, tick, value);
+                ++inserted;
+            }
+        }
+        return inserted;
+    }
 
     void* emplaceDefaultRaw(EntityId e, Tick tick) override {
         if constexpr (std::is_default_constructible_v<T>) {
@@ -380,12 +420,24 @@ public:
         }
     }
 
+    void shrinkToFit() override {
+        shrinkIndexArrays();
+        if constexpr (!kTag) {
+            m_data.shrink_to_fit();
+        }
+    }
+
     [[nodiscard]] usize memoryBytes() const noexcept override {
         usize bytes = indexMemoryBytes();
         if constexpr (!kTag) {
             bytes += m_data.capacity() * sizeof(T);
         }
         return bytes;
+    }
+
+    [[nodiscard]] usize usedBytes() const noexcept override {
+        const usize valSize = kTag ? 0 : sizeof(T);
+        return m_dense.size() * (valSize + sizeof(EntityId) + 2 * sizeof(Tick));
     }
 
 private:

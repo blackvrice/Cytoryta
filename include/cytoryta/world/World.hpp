@@ -21,18 +21,26 @@
 // 스레드 안전: World 하나는 한 스레드가 쓴다. 구조가 바뀌지 않는 동안 여러 스레드가 읽는 것 (const 메서드) 은 된다.
 //   Query::parallelEach 는 그 규칙 아래에서 서로 다른 엔티티를 동시에 쓴다. 같은 World 에 대한 임의의 동시 쓰기는 금지.
 
+#include <memory>
+#include <memory_resource>
 #include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <axiontela/memory/TrackingResource.hpp>
+
 #include <cytoryta/base/Assert.hpp>
 #include <cytoryta/base/Error.hpp>
+#include <cytoryta/base/Limits.hpp>
 #include <cytoryta/component/Component.hpp>
 #include <cytoryta/entity/EntityId.hpp>
 #include <cytoryta/entity/EntityManager.hpp>
+#include <cytoryta/query/ArchetypeQuery.hpp>
 #include <cytoryta/query/Query.hpp>
+#include <cytoryta/query/QueryCache.hpp>
+#include <cytoryta/storage/ArchetypeStorage.hpp>
 #include <cytoryta/storage/ComponentPoolTable.hpp>
 #include <cytoryta/storage/StructuralState.hpp>
 #include <cytoryta/world/WorldResources.hpp>
@@ -41,8 +49,12 @@
 namespace cytoryta::inline CYTORYTA_ABI_NAMESPACE {
 
 struct WorldOptions {
-    u64 maxEntities = 0;        // 살아 있는 엔티티 상한 (0 = 제한 없음, EcsLimits::kMaxEntitySlots)
-    usize reserveEntities = 0;  // 엔티티 슬롯 사전 예약
+    u64 maxEntities = 0;                                       // 살아 있는 엔티티 상한 (0 = 제한 없음)
+    usize reserveEntities = 0;                                 // 엔티티 슬롯 사전 예약
+    StoragePolicy storagePolicy = StoragePolicy::LegacySparseSet; // 기본값: Genesyra 호환 Sparse-set
+    usize chunkBytes = EcsLimits::kDefaultChunkBytes;          // Archetype 모드 기본 청크 크기 (16 KiB)
+    std::pmr::memory_resource* memoryResource = nullptr;       // 상위 메모리 자원 (nullptr = 기본)
+    MemoryBudget memoryBudget{};                               // 메모리 예산 (maxBytes == 0 이면 무제한)
 };
 
 class World {
@@ -55,6 +67,16 @@ public:
     ~World();
 
     [[nodiscard]] WorldId id() const noexcept { return m_id; }
+    [[nodiscard]] StoragePolicy storagePolicy() const noexcept { return m_storagePolicy; }
+    [[nodiscard]] u64 structuralVersion() const noexcept { return m_structuralVersion; }
+    [[nodiscard]] std::pmr::memory_resource* memoryResource() const noexcept { return m_activeMemoryResource; }
+    [[nodiscard]] axiontela::AllocationStats memoryStats() const noexcept {
+        return m_trackingResource ? m_trackingResource->stats() : axiontela::AllocationStats{};
+    }
+    [[nodiscard]] const MemoryBudget& memoryBudget() const noexcept { return m_memoryBudget; }
+    [[nodiscard]] ArchetypeStorage* archetypeStorage() noexcept { return m_archetypes.get(); }
+    [[nodiscard]] const ArchetypeStorage* archetypeStorage() const noexcept { return m_archetypes.get(); }
+    [[nodiscard]] QueryCache& queryCache() const noexcept { return m_queryCache; }
 
     // --- 엔티티 ----------------------------------------------------------------------------------------------------
     [[nodiscard]] EntityId create();
@@ -99,6 +121,10 @@ public:
         CYTORYTA_VERIFY(!m_structure.locked(), "World::emplace during a locked structure — use a CommandBuffer");
         CYTORYTA_VERIFY(alive(e), "World::emplace on a dead entity");
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        ++m_structuralVersion;
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return m_archetypes->addComponent<T>(e, m_tick, std::forward<Args>(args)...);
+        }
         return m_pools.ensure<T>().emplace(e, m_tick, std::forward<Args>(args)...);
     }
     template <Component T, class... Args>
@@ -111,12 +137,22 @@ public:
         if (auto r = checkMutable(e); !r) {
             return std::unexpected(std::move(r.error()));
         }
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            if (m_archetypes->has<T>(e)) {
+                return makeEcsError(EcsErrorCode::ComponentAlreadyPresent, "component already present",
+                                    ComponentTraits<T>::kName);
+            }
+            m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+            ++m_structuralVersion;
+            return &m_archetypes->addComponent<T>(e, m_tick, std::forward<Args>(args)...);
+        }
         auto& p = m_pools.ensure<T>();
         if (p.contains(e)) {
             return makeEcsError(EcsErrorCode::ComponentAlreadyPresent, "component already present",
                                 ComponentTraits<T>::kName);
         }
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        ++m_structuralVersion;
         return &p.emplace(e, m_tick, std::forward<Args>(args)...);
     }
     template <Component T, class... Args>
@@ -124,12 +160,27 @@ public:
         CYTORYTA_VERIFY(!m_structure.locked(), "World::emplaceOrReplace during a locked structure — use a CommandBuffer");
         CYTORYTA_VERIFY(alive(e), "World::emplaceOrReplace on a dead entity");
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        ++m_structuralVersion;
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return m_archetypes->emplaceOrReplaceComponent<T>(e, m_tick, std::forward<Args>(args)...);
+        }
         return m_pools.ensure<T>().emplaceOrReplace(e, m_tick, std::forward<Args>(args)...);
     }
     // 있는 값을 새 값으로 교체 (구조 변경이 아니므로 잠금 중에도 된다). 없으면 ComponentMissing.
     template <Component T, class... Args>
     EcsResult<T*> replace(EntityId e, Args&&... args) {
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            T* v = m_archetypes->tryGetForWrite<T>(e, m_tick);
+            if (v == nullptr) {
+                return makeEcsError(EcsErrorCode::ComponentMissing, "replace: entity has no such component",
+                                    ComponentTraits<T>::kName);
+            }
+            if constexpr (!kIsTagComponent<T>) {
+                *v = T(std::forward<Args>(args)...);
+            }
+            return v;
+        }
         auto* p = m_pools.find<T>();
         T* v = p == nullptr ? nullptr : p->replace(e, m_tick, std::forward<Args>(args)...);
         if (v == nullptr) {
@@ -144,20 +195,94 @@ public:
             return false;
         }
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            if (m_archetypes->removeComponent<T>(e)) {
+                ++m_structuralVersion;
+                return true;
+            }
+            return false;
+        }
         auto* p = m_pools.find<T>();
-        return p != nullptr && p->remove(e);
+        if (p != nullptr && p->remove(e)) {
+            ++m_structuralVersion;
+            return true;
+        }
+        return false;
+    }
+
+    // 대량 컴포넌트 추가/제거 (배치 처리)
+    template <Component T>
+    usize addBatch(std::span<const EntityId> entities, const T& value)
+        requires(std::is_copy_constructible_v<T>)
+    {
+        if (!checkStructuralChange("addBatch") || entities.empty()) {
+            return 0;
+        }
+        m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            usize added = 0;
+            for (const EntityId e : entities) {
+                if (alive(e) && !m_archetypes->has<T>(e)) {
+                    m_archetypes->addComponent<T>(e, m_tick, value);
+                    ++added;
+                }
+            }
+            if (added > 0) {
+                ++m_structuralVersion;
+            }
+            return added;
+        }
+        auto& p = m_pools.ensure<T>();
+        p.reserve(p.size() + entities.size());
+        usize added = 0;
+        for (const EntityId e : entities) {
+            if (alive(e) && !p.contains(e)) {
+                p.emplace(e, m_tick, value);
+                ++added;
+            }
+        }
+        if (added > 0) {
+            ++m_structuralVersion;
+        }
+        return added;
+    }
+
+    template <Component T>
+    usize removeBatch(std::span<const EntityId> entities) {
+        if (!checkStructuralChange("removeBatch") || entities.empty()) {
+            return 0;
+        }
+        m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        usize removed = 0;
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            for (const EntityId e : entities) {
+                removed += m_archetypes->removeComponent<T>(e) ? 1u : 0u;
+            }
+        } else if (auto* p = m_pools.find<T>()) {
+            removed = p->removeBatch(entities);
+        }
+        if (removed > 0) {
+            ++m_structuralVersion;
+        }
+        return removed;
     }
 
     // --- 컴포넌트: 접근 (언제나 가능) --------------------------------------------------------------------------------
     template <Component T>
     [[nodiscard]] bool has(EntityId e) const noexcept {
         m_structure.checkRead(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return alive(e) && m_archetypes->has<T>(e);
+        }
         const auto* p = m_pools.find<T>();
         return p != nullptr && p->contains(e);
     }
     template <Component T>
     [[nodiscard]] const T* tryGet(EntityId e) const noexcept {
         m_structure.checkRead(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return alive(e) ? m_archetypes->tryGet<T>(e) : nullptr;
+        }
         const auto* p = m_pools.find<T>();
         return p == nullptr ? nullptr : p->tryGet(e);
     }
@@ -171,6 +296,9 @@ public:
     template <Component T>
     [[nodiscard]] T* tryWrite(EntityId e) noexcept {
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return alive(e) ? m_archetypes->tryGetForWrite<T>(e, m_tick) : nullptr;
+        }
         auto* p = m_pools.find<T>();
         return p == nullptr ? nullptr : p->tryGetForWrite(e, m_tick);
     }
@@ -184,11 +312,17 @@ public:
     template <Component T>
     bool markChanged(EntityId e) noexcept {
         m_structure.checkWrite(stableIdOf<T>, ComponentTraits<T>::kName);
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return alive(e) && m_archetypes->markChanged<T>(e, m_tick);
+        }
         auto* p = m_pools.find<T>();
         return p != nullptr && p->markChanged(e, m_tick);
     }
     template <Component T>
     [[nodiscard]] usize count() const noexcept {
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            return m_archetypes->countOf<T>();
+        }
         const auto* p = m_pools.find<T>();
         return p == nullptr ? 0 : p->size();
     }
@@ -206,6 +340,22 @@ public:
                       "a const World only allows read access (const T, Read<T>, With, Exclude, Optional)");
         auto& self = const_cast<World&>(*this); // NOLINT — 쓰기 토큰이 없으므로 값을 바꾸지 않는다
         return Query<Ts...>(self.m_pools, self.m_structure, m_tick);
+    }
+    // Archetype 모드 전용 캐시된 고속 SoA 쿼리
+    template <class... Ts>
+    [[nodiscard]] ArchetypeQuery<Ts...> archetypeQuery() {
+        CYTORYTA_VERIFY(m_storagePolicy == StoragePolicy::Archetype && m_archetypes != nullptr,
+                        "World::archetypeQuery requires StoragePolicy::Archetype");
+        return ArchetypeQuery<Ts...>(*m_archetypes, m_queryCache, m_structure, m_tick);
+    }
+    template <class... Ts>
+    [[nodiscard]] ArchetypeQuery<Ts...> archetypeQuery() const {
+        static_assert((!detail::kWrites<typename detail::NormalizeAccess<Ts>::type> && ...),
+                      "a const World only allows read access (const T, Read<T>, With, Exclude, Optional)");
+        CYTORYTA_VERIFY(m_storagePolicy == StoragePolicy::Archetype && m_archetypes != nullptr,
+                        "World::archetypeQuery requires StoragePolicy::Archetype");
+        auto& self = const_cast<World&>(*this); // NOLINT
+        return ArchetypeQuery<Ts...>(*self.m_archetypes, self.m_queryCache, self.m_structure, m_tick);
     }
     // Genesyra 형식: view<Write<A>, Read<B>, Exclude<C>>()
     template <class... Access>
@@ -293,6 +443,8 @@ public:
     // --- 수명 · 검사 -------------------------------------------------------------------------------------------------
     // 모든 엔티티 · 컴포넌트 · 리소스 제거. 풀 슬롯과 타입 인덱스는 유지한다. 틱은 0 으로.
     void clear();
+    // 미사용 메모리 회수 (Sparse-set 빈 페이지 / Archetype 캐시 청크)
+    void shrinkStorage();
     // 깊은 복사 (새 WorldId). 복사할 수 없는 컴포넌트 · 리소스가 있으면 NotCopyable.
     [[nodiscard]] EcsResult<World> clone() const;
     // 내부 불변식 (풀 P1~P3, 풀의 모든 엔티티가 살아 있음, 로그 · 잠금 상태)
@@ -307,12 +459,20 @@ private:
     [[nodiscard]] EcsResult<void> checkMutable(EntityId e) const;
 
     WorldId m_id = kInvalidWorldId;
+    StoragePolicy m_storagePolicy = StoragePolicy::LegacySparseSet;
+    MemoryBudget m_memoryBudget{};
+    std::unique_ptr<axiontela::TrackingResource> m_trackingResource;
+    std::unique_ptr<axiontela::BudgetResource> m_budgetResource;
+    std::pmr::memory_resource* m_activeMemoryResource = nullptr;
     EntityManager m_entities;
     ComponentPoolTable m_pools;
+    std::unique_ptr<ArchetypeStorage> m_archetypes;
+    mutable QueryCache m_queryCache;
     WorldResources m_resources;
     std::vector<EntityId> m_created;
     std::vector<EntityId> m_destroyed;
     Tick m_tick = 0;
+    u64 m_structuralVersion = 0;
     mutable StructuralState m_structure;
 };
 

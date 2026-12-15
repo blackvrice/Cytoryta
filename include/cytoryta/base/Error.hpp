@@ -57,6 +57,14 @@ enum class EcsErrorCode : u16 {
     ValidationFailed,       // 내부 불변식 검사 실패 (validate)
     MissingStableKey,       // WorldHash: 안정 키가 없는 엔티티
     DuplicateStableKey,     // WorldHash: 같은 안정 키가 두 번
+    MemoryBudgetExceeded,   // 메모리 예산 초과
+    ArchetypeLimitReached,  // Archetype 상한 도달
+    ComponentLimitReached,  // 컴포넌트 타입 수 상한 도달
+    StorageLimitReached,    // 저장소/청크 상한 도달
+    QueryLimitReached,      // Query 필터 수 상한 도달
+    AllocationFailed,       // 메모리 할당 실패
+    UnsupportedStorageOperation, // 현재 StoragePolicy 에서 지원하지 않는 연산
+    Cancelled,              // 실행 취소됨 (Scheduler / TaskGraph)
 };
 
 [[nodiscard]] std::string_view ecsErrorCodeName(EcsErrorCode code) noexcept;

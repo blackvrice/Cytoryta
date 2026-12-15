@@ -82,6 +82,31 @@ bool EntityManager::destroy(EntityId id) {
     return true;
 }
 
+usize EntityManager::destroyMany(std::span<const EntityId> ids) {
+    if (ids.empty()) {
+        return 0;
+    }
+    // 최악의 경우 모든 ids 가 살아 있고 퇴역하지 않아 freeList 에 들어갈 수 있으므로 사전 확보
+    m_freeList.reserve(m_freeList.size() + ids.size());
+    usize destroyed = 0;
+    for (const EntityId id : ids) {
+        const u32 i = id.index();
+        if (i >= m_generations.size() || m_alive[i] == 0 || m_generations[i] != id.generation()) {
+            continue;
+        }
+        m_alive[i] = 0;
+        --m_aliveCount;
+        if (m_generations[i] == kMaxGeneration) {
+            ++m_retired;
+        } else {
+            m_freeList.push_back(i);
+            ++m_generations[i];
+        }
+        ++destroyed;
+    }
+    return destroyed;
+}
+
 EntityId EntityManager::current(u32 index) const noexcept {
     if (index >= m_generations.size() || m_alive[index] == 0) {
         return kNullEntity;
@@ -94,6 +119,10 @@ void EntityManager::reserve(usize slots) {
     m_alive.reserve(slots);
 }
 
+void EntityManager::shrinkFreeList() {
+    m_freeList.shrink_to_fit();
+}
+
 void EntityManager::clear() noexcept {
     m_generations.clear();
     m_alive.clear();
@@ -104,6 +133,17 @@ void EntityManager::clear() noexcept {
 
 usize EntityManager::memoryBytes() const noexcept {
     return m_generations.capacity() * sizeof(u32) + m_alive.capacity() * sizeof(u8) + m_freeList.capacity() * sizeof(u32);
+}
+
+EntityStatistics EntityManager::statistics() const noexcept {
+    return EntityStatistics{
+        .aliveCount = m_aliveCount,
+        .slotCount = m_generations.size(),
+        .capacity = m_generations.capacity(),
+        .freeCount = m_freeList.size(),
+        .retiredCount = m_retired,
+        .memoryBytes = memoryBytes(),
+    };
 }
 
 void EntityManager::debugSetGeneration(u32 index, u32 generation) noexcept {

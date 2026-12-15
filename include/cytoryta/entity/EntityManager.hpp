@@ -34,6 +34,8 @@ public:
 
     // 살아 있지 않은 핸들이면 false 를 돌려주고 아무것도 하지 않는다.
     bool destroy(EntityId id);
+    // 대량 제거 최적화: freeList 용량을 사전 확보하여 반복 재할당을 줄인다. 실제 제거된 수 반환.
+    usize destroyMany(std::span<const EntityId> ids);
 
     [[nodiscard]] bool alive(EntityId id) const noexcept {
         const u32 i = id.index();
@@ -46,6 +48,7 @@ public:
     [[nodiscard]] usize aliveCount() const noexcept { return m_aliveCount; }
     // 지금까지 만들어진 슬롯 수 (= 최대 index + 1)
     [[nodiscard]] usize slotCount() const noexcept { return m_generations.size(); }
+    [[nodiscard]] usize capacity() const noexcept { return m_generations.capacity(); }
     [[nodiscard]] usize retiredCount() const noexcept { return m_retired; }
     [[nodiscard]] usize freeCount() const noexcept { return m_freeList.size(); }
     [[nodiscard]] u64 maxAlive() const noexcept { return m_maxAlive; }
@@ -54,9 +57,11 @@ public:
     }
 
     void reserve(usize slots);
+    void shrinkFreeList();
     void clear() noexcept;
     // 사용 중인 바이트 (용량 기준)
     [[nodiscard]] usize memoryBytes() const noexcept;
+    [[nodiscard]] EntityStatistics statistics() const noexcept;
 
     // 테스트 전용: 특정 슬롯의 generation 을 강제로 설정한다 (퇴역 경로 시험).
     void debugSetGeneration(u32 index, u32 generation) noexcept;

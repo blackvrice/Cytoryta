@@ -4,6 +4,7 @@
 #include <string_view>
 #include <vector>
 
+#include <cytoryta/base/Limits.hpp>
 #include <cytoryta/component/Component.hpp>
 
 namespace cytoryta::inline CYTORYTA_ABI_NAMESPACE {
@@ -21,7 +22,9 @@ struct ComponentStatistics {
 
 struct WorldStatistics {
     WorldId worldId = kInvalidWorldId;
+    StoragePolicy storagePolicy = StoragePolicy::LegacySparseSet;
     Tick tick = 0;
+    u64 structuralVersion = 0;
     usize aliveEntities = 0;
     usize entitySlots = 0;    // 지금까지 만든 슬롯 수
     usize freeSlots = 0;      // 재사용 대기
@@ -29,11 +32,22 @@ struct WorldStatistics {
     usize componentPools = 0; // 만들어진 풀 수 (비어 있어도)
     usize components = 0;     // 모든 풀의 원소 수 합
     usize resources = 0;
+    usize archetypeCount = 0;
+    usize chunkCount = 0;
+    f64 chunkUtilization = 0.0;
+    u64 archetypeTransitions = 0;
+    u64 componentMoves = 0;
     usize entityMemoryBytes = 0;
     usize componentMemoryBytes = 0;
     usize componentUsedBytes = 0;
     // 저장 공간 활용률 = componentUsedBytes / componentMemoryBytes (0..1). 낮으면 용량이 남아 있다 (단편화 · 예약)
     f64 componentUtilization = 0.0;
+    usize trackedMemoryBytes = 0;
+    usize peakMemoryBytes = 0;
+    u64 allocationCount = 0;
+    usize memoryBudgetBytes = 0;
+    u64 queryCacheHits = 0;
+    u64 queryCacheMisses = 0;
     std::vector<ComponentStatistics> perComponent; // stableId 오름차순
 };
 

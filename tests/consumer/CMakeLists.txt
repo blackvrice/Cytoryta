@@ -10,11 +10,12 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CYTORYTA_CONSUMER_MODE "FIND_PACKAGE" CACHE STRING "FIND_PACKAGE | LOCKFILE")
+set(CYTORYTA_CONSUMER_VERSION "0.2" CACHE STRING "Expected Cytoryta version for find_package")
 if(CYTORYTA_CONSUMER_MODE STREQUAL "LOCKFILE")
     include("${CYTORYTA_DEPENDENCY_SCRIPT}")
     cytoryta_dependency(MODE PACKAGE LOCKFILE "${CYTORYTA_CONSUMER_LOCKFILE}" COMPONENTS World Command Simulation)
 else()
-    find_package(Cytoryta 0.1 CONFIG REQUIRED COMPONENTS World Command Simulation)
+    find_package(Cytoryta ${CYTORYTA_CONSUMER_VERSION} CONFIG REQUIRED COMPONENTS World Command Simulation)
 endif()
 
 # 필요한 모듈만: World + Command (Base · Entity · Component · Storage · Query 와 Axiontela 는 자동으로 따라온다)

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <vector>
 
+#include <cytoryta/storage/ArchetypeStorage.hpp>
 #include <cytoryta/storage/ComponentPool.hpp>
 #include <cytoryta/storage/ComponentPoolTable.hpp>
 #include <cytoryta/storage/StructuralState.hpp>
@@ -149,4 +150,80 @@ TEST_CASE("structural state: lock nests and the guard releases") {
         CHECK(s.lockDepth() == 2);
     }
     CHECK_FALSE(s.locked());
+}
+
+TEST_CASE("storage: sparse-set batch operations and shrinkToFit") {
+    ComponentPool<Position> pool;
+    std::vector<EntityId> ids;
+    for (u32 i = 0; i < 5000; ++i) {
+        ids.push_back(EntityId::make(i, 0));
+    }
+    CHECK(pool.emplaceBatch(ids, 1, Position{1.0f, 2.0f}) == 5000);
+    CHECK(pool.size() == 5000);
+    CHECK(pool.sparsePageCount() == 2);
+    CHECK(pool.usedBytes() > 0);
+    auto span = pool.mutableData(2);
+    CHECK(span.size() == 5000);
+    span[0].x = 42.0f;
+    CHECK(pool.changedAt(0) == 2);
+    CHECK(pool.removeBatch(ids) == 5000);
+    CHECK(pool.empty());
+    pool.shrinkToFit();
+    CHECK(pool.sparsePageCount() == 0);
+    CHECK(pool.validate().has_value());
+}
+
+TEST_CASE("storage: archetype and chunk transitions with move-only, over-aligned, tag and non-trivial") {
+    ArchetypeStorage storage(4096);
+    std::vector<EntityId> entities;
+    for (u32 i = 0; i < 300; ++i) {
+        const EntityId e = EntityId::make(i, 0);
+        entities.push_back(e);
+        storage.attachEntity(e);
+        storage.addComponent<Position>(e, 1, Position{static_cast<f32>(i), static_cast<f32>(i) * 2.0f});
+        storage.addComponent<Velocity>(e, 1, Velocity{1.0f, -1.0f});
+        if (i % 2 == 0) {
+            storage.addComponent<Owned>(e, 1, static_cast<int>(i));
+        }
+        if (i % 3 == 0) {
+            storage.addComponent<Wide>(e, 1);
+            const Wide* w = storage.tryGet<Wide>(e);
+            REQUIRE(w != nullptr);
+            CHECK((reinterpret_cast<std::uintptr_t>(w) % alignof(Wide)) == 0);
+        }
+        if (i % 5 == 0) {
+            storage.addComponent<Dead>(e, 1);
+        }
+    }
+    CHECK(storage.validate().has_value());
+
+    // 데이터 보존 및 컴포넌트 제거 검증
+    for (u32 i = 0; i < 300; ++i) {
+        const EntityId e = entities[i];
+        const Position* p = storage.tryGet<Position>(e);
+        REQUIRE(p != nullptr);
+        CHECK(p->x == static_cast<f32>(i));
+        if (i % 2 == 0) {
+            const Owned* o = storage.tryGet<Owned>(e);
+            REQUIRE(o != nullptr);
+            REQUIRE(o->value != nullptr);
+            CHECK(*o->value == static_cast<int>(i));
+        }
+        if (i % 4 == 0) {
+            CHECK(storage.removeComponent<Velocity>(e));
+            CHECK_FALSE(storage.has<Velocity>(e));
+            CHECK(storage.has<Position>(e));
+        }
+    }
+    CHECK(storage.validate().has_value());
+
+    // 절반 삭제 후 청크 재활용 및 불변식 검증
+    for (u32 i = 0; i < 150; ++i) {
+        CHECK(storage.detachEntity(entities[i]));
+    }
+    CHECK(storage.validate().has_value());
+    const auto stats = storage.statistics();
+    CHECK(stats.totalEntities == 150);
+    CHECK(stats.transitionCount > 300);
+    CHECK(stats.componentMoveCount > 0);
 }

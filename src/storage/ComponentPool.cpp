@@ -20,6 +20,25 @@ usize ComponentPoolBase::sparsePageCount() const noexcept {
     return n;
 }
 
+void ComponentPoolBase::shrinkIndexArrays() {
+    for (auto& page : m_sparse) {
+        if (!page) {
+            continue;
+        }
+        const bool anyUsed = std::any_of(page->begin(), page->end(), [](u32 v) { return v != kNone; });
+        if (!anyUsed) {
+            page.reset();
+        }
+    }
+    while (!m_sparse.empty() && !m_sparse.back()) {
+        m_sparse.pop_back();
+    }
+    m_sparse.shrink_to_fit();
+    m_dense.shrink_to_fit();
+    m_changed.shrink_to_fit();
+    m_added.shrink_to_fit();
+}
+
 EcsResult<void> ComponentPoolBase::validate() const {
     const std::string ctx{name()};
     const usize n = m_dense.size();

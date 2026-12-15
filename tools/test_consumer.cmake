@@ -71,6 +71,7 @@ endmacro()
 
 # 2) FIND_PACKAGE
 run("${CMAKE_COMMAND}" -S "${ROOT}/tests/consumer" -B "${build}/find" -G "${GENERATOR}"
+    "-DCYTORYTA_CONSUMER_VERSION=${version}"
     "-DCMAKE_PREFIX_PATH=${PACKAGE_DIR}\;${AXIONTELA_DIR}")
 foreach(config Debug Release)
     run("${CMAKE_COMMAND}" --build "${build}/find" --config ${config})
@@ -89,6 +90,18 @@ file(TO_CMAKE_PATH "${archive}" archive_path)
 string(REGEX REPLACE "^Cytoryta-[0-9.]+-" "" plat "${pkgname}")
 file(READ "${ROOT}/cytoryta.lock.json" axlock)
 string(JSON axentry GET "${axlock}" sdks Axiontela)
+# Axiontela 공개 릴리스 URL 이 아직 없는 경우, AXIONTELA_DIR 옆의 로컬 아카이브(.zip/.tar.gz)로 로컬 검증용 잠금 항목을 만든다
+string(JSON _ax_url ERROR_VARIABLE _ax_url_err GET "${axentry}" packages ${plat} url)
+if(_ax_url_err OR NOT _ax_url)
+    get_filename_component(_ax_parent "${AXIONTELA_DIR}" DIRECTORY)
+    get_filename_component(_ax_name "${AXIONTELA_DIR}" NAME)
+    file(GLOB _ax_archive "${_ax_parent}/${_ax_name}.zip" "${_ax_parent}/${_ax_name}.tar.gz")
+    if(_ax_archive)
+        file(SHA256 "${_ax_archive}" _ax_sha)
+        file(TO_CMAKE_PATH "${_ax_archive}" _ax_path)
+        set(axentry "{\"version\": \"${dep_version}\", \"packages\": {\"${plat}\": {\"url\": \"file:///${_ax_path}\", \"sha256\": \"${_ax_sha}\"}}}")
+    endif()
+endif()
 set(lock "${build}/cytoryta.lock.json")
 file(WRITE "${lock}" "{
   \"format\": 1,

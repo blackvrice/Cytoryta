@@ -51,6 +51,29 @@ struct EntityHandle {
     friend constexpr bool operator==(EntityHandle, EntityHandle) noexcept = default;
 };
 
+// Archetype / Chunk 저장소에서 엔티티의 물리적 저장 위치.
+using ArchetypeId = u32;
+inline constexpr ArchetypeId kInvalidArchetypeId = 0xFFFF'FFFFu;
+
+struct EntityLocation {
+    ArchetypeId archetypeId = kInvalidArchetypeId;
+    u32 chunkIndex = 0;
+    u32 rowIndex = 0;
+
+    [[nodiscard]] constexpr bool valid() const noexcept { return archetypeId != kInvalidArchetypeId; }
+    friend constexpr bool operator==(EntityLocation, EntityLocation) noexcept = default;
+};
+
+// EntityManager 진단 통계.
+struct EntityStatistics {
+    usize aliveCount = 0;
+    usize slotCount = 0;
+    usize capacity = 0;
+    usize freeCount = 0;
+    usize retiredCount = 0;
+    usize memoryBytes = 0;
+};
+
 } // namespace cytoryta
 
 template <>

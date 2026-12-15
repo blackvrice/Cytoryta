@@ -5,7 +5,7 @@
 namespace cytoryta::inline CYTORYTA_ABI_NAMESPACE {
 namespace {
 
-constexpr std::array<std::string_view, 21> kNames{
+constexpr std::array<std::string_view, 29> kNames{
     "None",
     "InvalidEntity",
     "StaleEntity",
@@ -27,6 +27,14 @@ constexpr std::array<std::string_view, 21> kNames{
     "ValidationFailed",
     "MissingStableKey",
     "DuplicateStableKey",
+    "MemoryBudgetExceeded",
+    "ArchetypeLimitReached",
+    "ComponentLimitReached",
+    "StorageLimitReached",
+    "QueryLimitReached",
+    "AllocationFailed",
+    "UnsupportedStorageOperation",
+    "Cancelled",
 };
 
 constexpr std::string_view kPrefix = "ecs.";
@@ -54,7 +62,18 @@ ErrorCode toErrorCode(EcsErrorCode code) noexcept {
     case EcsErrorCode::MissingStableKey:
         return ErrorCode::NotFound;
     case EcsErrorCode::EntityLimitReached:
+    case EcsErrorCode::ArchetypeLimitReached:
+    case EcsErrorCode::ComponentLimitReached:
+    case EcsErrorCode::StorageLimitReached:
+    case EcsErrorCode::QueryLimitReached:
+    case EcsErrorCode::MemoryBudgetExceeded:
         return ErrorCode::OutOfRange;
+    case EcsErrorCode::AllocationFailed:
+        return ErrorCode::OutOfMemory;
+    case EcsErrorCode::UnsupportedStorageOperation:
+        return ErrorCode::Unsupported;
+    case EcsErrorCode::Cancelled:
+        return ErrorCode::Cancelled;
     case EcsErrorCode::ComponentAlreadyPresent:
     case EcsErrorCode::DuplicateComponent:
     case EcsErrorCode::DuplicateSystem:

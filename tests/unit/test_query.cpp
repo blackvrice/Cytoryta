@@ -7,6 +7,7 @@
 
 #include <axiontela/task/JobSystem.hpp>
 
+#include <cytoryta/query/ArchetypeQuery.hpp>
 #include <cytoryta/query/Query.hpp>
 
 #include "support/TestComponents.hpp"
@@ -151,4 +152,71 @@ TEST_CASE("query: parallelEach gives the same result for any worker count") {
             CHECK(out == reference);
         }
     }
+}
+
+TEST_CASE("query: ArchetypeQuery with QueryCache, filters, chunk view, and parallelEach") {
+    ArchetypeStorage storage(4096);
+    QueryCache cache;
+    StructuralState state;
+
+    for (u32 i = 0; i < 1000; ++i) {
+        const EntityId e = EntityId::make(i, 0);
+        storage.attachEntity(e);
+        storage.addComponent<Position>(e, 1, Position{static_cast<f32>(i), 0.0f});
+        storage.addComponent<Velocity>(e, 1, Velocity{2.0f, 3.0f});
+        if (i % 10 == 0) {
+            storage.addComponent<Dead>(e, 1);
+        }
+        if (i % 2 == 0) {
+            storage.addComponent<Health>(e, 2, Health{50});
+        }
+    }
+
+    // 1) 첫 쿼리: 캐시 미스
+    ArchetypeQuery<Position, const Velocity, Exclude<Dead>, Optional<Health>> q1(storage, cache, state, 3);
+    CHECK(q1.count() == 900);
+    CHECK(cache.statistics().misses == 1);
+    CHECK(cache.statistics().hits == 0);
+
+    // 2) 두 번째 쿼리: 캐시 히트
+    usize visited = 0;
+    usize withHealth = 0;
+    q1.each([&](Position& p, const Velocity& v, const Health* h) {
+        p.x += v.dx;
+        p.y += v.dy;
+        ++visited;
+        if (h != nullptr) {
+            ++withHealth;
+        }
+    });
+    CHECK(visited == 900);
+    CHECK(withHealth == 400); // 짝수 500 중 10의 배수(Dead) 100 제외
+    CHECK(cache.statistics().hits >= 1);
+
+    // 3) 새 Archetype 생성 시 증분 갱신 확인
+    const EntityId extra = EntityId::make(2000, 0);
+    storage.attachEntity(extra);
+    storage.addComponent<Position>(extra, 4, Position{1.0f, 1.0f});
+    storage.addComponent<Velocity>(extra, 4, Velocity{1.0f, 1.0f});
+    storage.addComponent<Selected>(extra, 4);
+    CHECK(q1.count() == 901);
+
+    // 4) eachChunk 배치 접근 확인
+    usize chunkEntities = 0;
+    ArchetypeQuery<Position, const Velocity>(storage, cache, state, 5).eachChunk([&](ChunkView view) {
+        auto pos = view.mutableColumn<Position>();
+        auto vel = view.column<Velocity>();
+        REQUIRE(pos.size() == vel.size());
+        for (usize i = 0; i < pos.size(); ++i) {
+            pos[i].x += vel[i].dx;
+        }
+        chunkEntities += view.count();
+    });
+    CHECK(chunkEntities == 1001);
+
+    // 5) parallelEach 확인
+    axiontela::JobSystem jobs(4);
+    ArchetypeQuery<Position, const Velocity>(storage, cache, state, 6)
+        .parallelEach(&jobs, 64, [](Position& p, const Velocity& v) { p.y += v.dy; });
+    CHECK(storage.tryGet<Position>(EntityId::make(1, 0))->y == 6.0f);
 }

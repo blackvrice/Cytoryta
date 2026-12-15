@@ -65,35 +65,67 @@ EcsResult<WorldResources> WorldResources::clone() const {
 // ---------------------------------------------------------------------------------------------------------------------
 // World
 
-World::World(const WorldOptions& options) : m_id(allocateWorldId()), m_entities(options.maxEntities) {
+World::World(const WorldOptions& options)
+    : m_id(allocateWorldId()), m_storagePolicy(options.storagePolicy), m_memoryBudget(options.memoryBudget),
+      m_entities(options.maxEntities) {
+    std::pmr::memory_resource* upstream =
+        options.memoryResource != nullptr ? options.memoryResource : std::pmr::get_default_resource();
+    m_trackingResource = std::make_unique<axiontela::TrackingResource>(upstream);
+    if (options.memoryBudget.maxBytes > 0 && options.memoryBudget.enforce) {
+        m_budgetResource = std::make_unique<axiontela::BudgetResource>(options.memoryBudget.maxBytes,
+                                                                       m_trackingResource.get());
+        m_activeMemoryResource = m_budgetResource.get();
+    } else {
+        m_activeMemoryResource = m_trackingResource.get();
+    }
+    if (m_storagePolicy == StoragePolicy::Archetype) {
+        m_archetypes = std::make_unique<ArchetypeStorage>(options.chunkBytes, m_activeMemoryResource);
+    }
     if (options.reserveEntities > 0) {
         m_entities.reserve(options.reserveEntities);
     }
 }
 
 World::World(CloneTag, EntityManager entities, ComponentPoolTable pools, WorldResources resources, Tick tick)
-    : m_id(allocateWorldId()), m_entities(std::move(entities)), m_pools(std::move(pools)),
+    : m_id(allocateWorldId()), m_trackingResource(std::make_unique<axiontela::TrackingResource>()),
+      m_activeMemoryResource(m_trackingResource.get()), m_entities(std::move(entities)), m_pools(std::move(pools)),
       m_resources(std::move(resources)), m_tick(tick) {}
 
 World::World(World&& other) noexcept
-    : m_id(other.m_id), m_entities(std::move(other.m_entities)), m_pools(std::move(other.m_pools)),
-      m_resources(std::move(other.m_resources)), m_created(std::move(other.m_created)),
-      m_destroyed(std::move(other.m_destroyed)), m_tick(other.m_tick) {
+    : m_id(other.m_id), m_storagePolicy(other.m_storagePolicy), m_memoryBudget(other.m_memoryBudget),
+      m_trackingResource(std::move(other.m_trackingResource)), m_budgetResource(std::move(other.m_budgetResource)),
+      m_activeMemoryResource(other.m_activeMemoryResource), m_entities(std::move(other.m_entities)),
+      m_pools(std::move(other.m_pools)), m_archetypes(std::move(other.m_archetypes)),
+      m_queryCache(std::move(other.m_queryCache)), m_resources(std::move(other.m_resources)),
+      m_created(std::move(other.m_created)), m_destroyed(std::move(other.m_destroyed)), m_tick(other.m_tick),
+      m_structuralVersion(other.m_structuralVersion) {
     CYTORYTA_ASSERT(!other.m_structure.locked(), "moving a World while its structure is locked");
     other.m_id = kInvalidWorldId;
+    other.m_activeMemoryResource = nullptr;
 }
 
 World& World::operator=(World&& other) noexcept {
     if (this != &other) {
         CYTORYTA_ASSERT(!m_structure.locked() && !other.m_structure.locked(), "moving a World while it is locked");
+        // m_archetypes 를 메모리 자원보다 먼저 해제한다
+        m_archetypes.reset();
         m_id = other.m_id;
+        m_storagePolicy = other.m_storagePolicy;
+        m_memoryBudget = other.m_memoryBudget;
+        m_trackingResource = std::move(other.m_trackingResource);
+        m_budgetResource = std::move(other.m_budgetResource);
+        m_activeMemoryResource = other.m_activeMemoryResource;
         m_entities = std::move(other.m_entities);
         m_pools = std::move(other.m_pools);
+        m_archetypes = std::move(other.m_archetypes);
+        m_queryCache = std::move(other.m_queryCache);
         m_resources = std::move(other.m_resources);
         m_created = std::move(other.m_created);
         m_destroyed = std::move(other.m_destroyed);
         m_tick = other.m_tick;
+        m_structuralVersion = other.m_structuralVersion;
         other.m_id = kInvalidWorldId;
+        other.m_activeMemoryResource = nullptr;
     }
     return *this;
 }
@@ -132,7 +164,11 @@ EntityId World::create() {
     reserveOneMore(m_created); // 로그 기록이 실패해 엔티티만 남는 일이 없게
     const EntityId e = m_entities.create();
     if (e.valid()) {
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            m_archetypes->attachEntity(e);
+        }
         m_created.push_back(e);
+        ++m_structuralVersion;
     }
     return e;
 }
@@ -144,7 +180,11 @@ EcsResult<EntityId> World::tryCreate() {
     reserveOneMore(m_created);
     auto e = m_entities.tryCreate();
     if (e) {
+        if (m_storagePolicy == StoragePolicy::Archetype) {
+            m_archetypes->attachEntity(*e);
+        }
         m_created.push_back(*e);
+        ++m_structuralVersion;
     }
     return e;
 }
@@ -158,7 +198,15 @@ EcsResult<void> World::createMany(usize count, std::vector<EntityId>& out) {
     if (auto r = m_entities.createMany(count, out); !r) {
         return r;
     }
+    if (m_storagePolicy == StoragePolicy::Archetype) {
+        for (usize i = before; i < out.size(); ++i) {
+            m_archetypes->attachEntity(out[i]);
+        }
+    }
     m_created.insert(m_created.end(), out.begin() + static_cast<std::ptrdiff_t>(before), out.end());
+    if (count > 0) {
+        ++m_structuralVersion;
+    }
     return {};
 }
 
@@ -170,9 +218,14 @@ bool World::destroy(EntityId e) {
         return false;
     }
     reserveOneMore(m_destroyed);
-    m_pools.removeEntity(e);
+    if (m_storagePolicy == StoragePolicy::Archetype) {
+        m_archetypes->detachEntity(e);
+    } else {
+        m_pools.removeEntity(e);
+    }
     m_entities.destroy(e);
     m_destroyed.push_back(e);
+    ++m_structuralVersion;
     return true;
 }
 
@@ -235,14 +288,29 @@ const ComponentPoolBase* World::poolByStableId(StableId id) const noexcept {
 void World::clear() {
     CYTORYTA_VERIFY(!m_structure.locked(), "World::clear while the structure is locked");
     m_pools.clearAll();
+    if (m_archetypes) {
+        m_archetypes->clear();
+    }
+    m_queryCache.invalidate();
     m_entities.clear();
     m_resources.clear();
     m_created.clear();
     m_destroyed.clear();
     m_tick = 0;
+    ++m_structuralVersion;
+}
+
+void World::shrinkStorage() {
+    CYTORYTA_VERIFY(!m_structure.locked(), "World::shrinkStorage while the structure is locked");
+    m_entities.shrinkFreeList();
+    m_pools.forEachPool([](ComponentPoolBase& p) { p.shrinkToFit(); });
 }
 
 EcsResult<World> World::clone() const {
+    if (m_storagePolicy == StoragePolicy::Archetype) {
+        return makeEcsError(EcsErrorCode::UnsupportedStorageOperation,
+                            "World::clone is currently supported in LegacySparseSet mode", "World::clone");
+    }
     auto pools = m_pools.clone();
     if (!pools) {
         return std::unexpected(std::move(pools.error()));
@@ -259,24 +327,31 @@ EcsResult<World> World::clone() const {
 }
 
 EcsResult<void> World::validate() const {
-    if (auto r = m_pools.validate(); !r) {
-        return r;
-    }
-    EcsResult<void> result;
-    m_pools.forEachPool([&](const ComponentPoolBase& p) {
-        if (!result) {
-            return;
+    if (m_storagePolicy == StoragePolicy::Archetype && m_archetypes) {
+        if (auto r = m_archetypes->validate(); !r) {
+            return r;
         }
-        for (const EntityId e : p.entities()) {
-            if (!m_entities.alive(e)) {
-                result = makeEcsError(EcsErrorCode::ValidationFailed,
-                                      std::format("component '{}' is attached to dead entity {:#x}", p.name(), e.raw));
+    } else {
+        if (auto r = m_pools.validate(); !r) {
+            return r;
+        }
+        EcsResult<void> result;
+        m_pools.forEachPool([&](const ComponentPoolBase& p) {
+            if (!result) {
                 return;
             }
+            for (const EntityId e : p.entities()) {
+                if (!m_entities.alive(e)) {
+                    result = makeEcsError(EcsErrorCode::ValidationFailed,
+                                          std::format("component '{}' is attached to dead entity {:#x}", p.name(),
+                                                      e.raw));
+                    return;
+                }
+            }
+        });
+        if (!result) {
+            return result;
         }
-    });
-    if (!result) {
-        return result;
     }
     if (m_structure.locked()) {
         return makeEcsError(EcsErrorCode::ValidationFailed, "structure lock is held outside a system/query");
@@ -292,7 +367,9 @@ EcsResult<void> World::validate() const {
 WorldStatistics World::statistics() const {
     WorldStatistics s;
     s.worldId = m_id;
+    s.storagePolicy = m_storagePolicy;
     s.tick = m_tick;
+    s.structuralVersion = m_structuralVersion;
     s.aliveEntities = m_entities.aliveCount();
     s.entitySlots = m_entities.slotCount();
     s.freeSlots = m_entities.freeCount();
@@ -301,6 +378,30 @@ WorldStatistics World::statistics() const {
     s.components = m_pools.componentCount();
     s.resources = m_resources.size();
     s.entityMemoryBytes = m_entities.memoryBytes();
+    if (m_trackingResource) {
+        const auto mem = m_trackingResource->stats();
+        s.trackedMemoryBytes = mem.bytesInUse;
+        s.peakMemoryBytes = mem.peakBytes;
+        s.allocationCount = mem.allocations;
+    }
+    s.memoryBudgetBytes = m_memoryBudget.maxBytes;
+    const auto qcs = m_queryCache.statistics();
+    s.queryCacheHits = qcs.hits;
+    s.queryCacheMisses = qcs.misses;
+
+    if (m_storagePolicy == StoragePolicy::Archetype && m_archetypes) {
+        const auto as = m_archetypes->statistics();
+        s.archetypeCount = as.archetypeCount;
+        s.chunkCount = as.chunkCount;
+        s.chunkUtilization = as.chunkUtilization;
+        s.archetypeTransitions = as.transitionCount;
+        s.componentMoves = as.componentMoveCount;
+        s.componentMemoryBytes = as.memoryReservedBytes;
+        s.componentUsedBytes = as.memoryUsedBytes;
+        s.componentUtilization = as.chunkUtilization;
+        return s;
+    }
+
     for (const ComponentPoolBase* p : m_pools.sortedByStableId()) {
         ComponentStatistics c;
         c.name = p->name();

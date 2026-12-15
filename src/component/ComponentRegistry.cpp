@@ -30,6 +30,43 @@ const ComponentDescriptor* ComponentRegistry::find(std::string_view name) const 
     return find(stableIdFromName(name));
 }
 
+const ComponentDescriptor* ComponentRegistry::findByTypeId(ComponentTypeId typeId) const noexcept {
+    if (typeId == kInvalidComponentTypeId) {
+        return nullptr;
+    }
+    for (const ComponentDescriptor& d : m_descriptors) {
+        if (d.typeId == typeId) {
+            return &d;
+        }
+    }
+    return nullptr;
+}
+
+EcsResult<ComponentTypeId> ComponentRegistry::registerRuntime(ComponentDescriptor descriptor) {
+    if (!isValidComponentName(descriptor.name)) {
+        return makeEcsError(EcsErrorCode::InvalidComponentName,
+                            "invalid component name '" + std::string(descriptor.name) + "'");
+    }
+    if (descriptor.stableId == 0) {
+        descriptor.stableId = stableIdFromName(descriptor.name);
+    }
+    if (descriptor.version == 0) {
+        descriptor.version = 1;
+    }
+    descriptor.flags = effectiveFlags(descriptor.flags);
+    if (descriptor.align == 0) {
+        descriptor.align = 1;
+    }
+    if (descriptor.typeId == kInvalidComponentTypeId) {
+        descriptor.typeId = detail::allocateComponentTypeId();
+    }
+    const ComponentTypeId assignedId = descriptor.typeId;
+    if (auto r = insert(std::move(descriptor)); !r) {
+        return std::unexpected(std::move(r.error()));
+    }
+    return assignedId;
+}
+
 EcsResult<void> ComponentRegistry::insert(ComponentDescriptor d) {
     if (!isValidComponentName(d.name)) {
         return makeEcsError(EcsErrorCode::InvalidComponentName, "invalid component name '" + std::string(d.name) + "'");

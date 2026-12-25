@@ -13,7 +13,7 @@ CYTORYTA_COMPONENT(Hp, "consumer.hp", 1, cytoryta::ComponentFlags::None);
 
 int main() {
     if (CYTORYTA_VERSION_MAJOR != 0 || CYTORYTA_VERSION_MINOR < 2 ||
-        std::string_view(CYTORYTA_AXIONTELA_VERSION) != "0.3.0") {
+        std::string_view(CYTORYTA_AXIONTELA_VERSION) != "0.3.1") {
         std::puts("unexpected version");
         return 1;
     }

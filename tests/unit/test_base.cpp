@@ -28,6 +28,6 @@ TEST_CASE("version: generated header matches the project version") {
     CHECK(CYTORYTA_VERSION_MAJOR == 0);
     CHECK(CYTORYTA_VERSION_MINOR == 3);
     CHECK(std::string_view(CYTORYTA_VERSION_STRING) == "0.3.0");
-    CHECK(std::string_view(kAxiontelaVersionString) == "0.3.0");
+    CHECK(std::string_view(kAxiontelaVersionString) == "0.3.1");
     CHECK(EcsLimits::kMaxEntitySlots == 0xFFFF'FFFEu);
 }

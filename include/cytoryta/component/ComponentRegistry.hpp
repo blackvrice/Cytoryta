@@ -26,7 +26,15 @@
 
 namespace cytoryta::inline CYTORYTA_ABI_NAMESPACE {
 
+// 열거자 Entity 는 범위가 있는 이름이라 전역 별칭 cytoryta::Entity 를 가리지 않는다 — GCC 14 의 -Wshadow 오탐만 끈다
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
 enum class FieldKind : u8 { Bool, SignedInt, UnsignedInt, Float, Enum, Vec2, Vec2i, Entity, String, Sequence, Struct, Custom };
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 struct FieldDescriptor {
     std::string_view name; // reflect 가 넘긴 정적 문자열

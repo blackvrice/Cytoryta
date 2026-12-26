@@ -61,9 +61,9 @@ bool same(const World& w, const std::map<u64, ModelEntity>& model) {
         if (m.dead != w.has<Dead>(e)) {
             return false;
         }
-        positions += m.position ? 1 : 0;
-        healths += m.health ? 1 : 0;
-        deads += m.dead ? 1 : 0;
+        positions += m.position ? 1u : 0u;
+        healths += m.health ? 1u : 0u;
+        deads += m.dead ? 1u : 0u;
     }
     return w.count<Position>() == positions && w.count<Health>() == healths && w.count<Dead>() == deads &&
            w.query<const Position, const Health>().without<Dead>().count() ==

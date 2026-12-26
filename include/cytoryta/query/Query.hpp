@@ -55,6 +55,9 @@ public:
         (checkAccess<Access>(), ...);
     }
 
+    // 임시 쿼리에 이어 쓰는 && 오버로드는 값을 돌려준다. 참조를 돌려주면
+    //   for (auto [e, p] : world.query<P>().without<Q>())
+    // 에서 쿼리 임시 객체가 순회 전에 사라진다 (range-for 는 값으로 받은 임시 객체의 수명만 늘린다).
     // --- 실행 시간 필터 -------------------------------------------------------------------------------------------
     template <Component T>
     BasicQuery& with() & {
@@ -63,7 +66,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicQuery&& with() && {
+    BasicQuery with() && {
         return std::move(with<T>());
     }
     template <Component T>
@@ -77,7 +80,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicQuery&& without() && {
+    BasicQuery without() && {
         return std::move(without<T>());
     }
     template <Component T>
@@ -87,7 +90,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicQuery&& changedSince(Tick baseline) && {
+    BasicQuery changedSince(Tick baseline) && {
         return std::move(changedSince<T>(baseline));
     }
     template <Component T>
@@ -97,7 +100,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicQuery&& addedSince(Tick baseline) && {
+    BasicQuery addedSince(Tick baseline) && {
         return std::move(addedSince<T>(baseline));
     }
 

@@ -51,7 +51,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicArchetypeQuery&& with() && {
+    BasicArchetypeQuery with() && {
         return std::move(with<T>());
     }
 
@@ -62,7 +62,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicArchetypeQuery&& without() && {
+    BasicArchetypeQuery without() && {
         return std::move(without<T>());
     }
 
@@ -76,7 +76,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicArchetypeQuery&& changedSince(Tick baseline) && {
+    BasicArchetypeQuery changedSince(Tick baseline) && {
         return std::move(changedSince<T>(baseline));
     }
 
@@ -90,7 +90,7 @@ public:
         return *this;
     }
     template <Component T>
-    BasicArchetypeQuery&& addedSince(Tick baseline) && {
+    BasicArchetypeQuery addedSince(Tick baseline) && {
         return std::move(addedSince<T>(baseline));
     }
 

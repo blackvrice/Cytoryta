@@ -12,7 +12,7 @@ set(CYTORYTA_TESTS_System      unit/test_system.cpp)
 set(CYTORYTA_TESTS_Scheduler   unit/test_scheduler.cpp)
 set(CYTORYTA_TESTS_Determinism unit/test_determinism.cpp)
 set(CYTORYTA_TESTS_Simulation  unit/test_simulation.cpp)
-set(CYTORYTA_TESTS_Diagnostics unit/test_diagnostics.cpp)
+set(CYTORYTA_TESTS_Diagnostics unit/test_diagnostics.cpp unit/test_v0_4.cpp)
 
 add_library(cytoryta_doctest_main STATIC main.cpp)
 target_include_directories(cytoryta_doctest_main SYSTEM PUBLIC third_party)

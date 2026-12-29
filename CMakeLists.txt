@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Cytoryta VERSION 0.3.0 DESCRIPTION "Cross-platform C++23 Entity Component System SDK" LANGUAGES CXX)
+project(Cytoryta VERSION 0.4.0 DESCRIPTION "Cross-platform C++23 Entity Component System SDK" LANGUAGES CXX)
 
 # Cytoryta — 독립 C++23 ECS SDK (Axiontela 기반). docs/ARCHITECTURE.md
 # 모듈 그래프: cmake/CytorytaModuleGraph.cmake (단일 진실원)
@@ -58,8 +58,10 @@ else()
     include("${Axiontela_DIR}/AxiontelaConfigVersion.cmake")
     set(Axiontela_VERSION "${PACKAGE_VERSION}")
 endif()
-if(NOT Axiontela_VERSION VERSION_EQUAL CYTORYTA_AXIONTELA_VERSION)
-    message(FATAL_ERROR "Cytoryta: Axiontela ${Axiontela_VERSION} found, lock file pins ${CYTORYTA_AXIONTELA_VERSION}")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+" _ax_found_mm "${Axiontela_VERSION}")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+" _ax_lock_mm "${CYTORYTA_AXIONTELA_VERSION}")
+if(NOT _ax_found_mm STREQUAL _ax_lock_mm)
+    message(FATAL_ERROR "Cytoryta: Axiontela ${Axiontela_VERSION} found, lock file requires ${_ax_lock_mm}.x ABI")
 endif()
 
 # --- 버전 헤더 (설치된다) -------------------------------------------------
